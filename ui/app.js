@@ -701,7 +701,7 @@ async function publishAll() {
     if (state === 'login-required') setAccount(platform, 'signedOut')
   }
   message(outcomes.map(({ platform, state, detail }) =>
-    `${platforms[platform].name}：${['failed', 'saved'].includes(state) && detail ? detail : labels[state]}`).join(' · '),
+    `${platforms[platform].name}：${['failed', 'saved'].includes(state) && detail ? detail : labels[state]}`).join('\n'),
     outcomes.some(({ state }) => state === 'failed'))
 }
 

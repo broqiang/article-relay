@@ -230,6 +230,17 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .stage-bar h2 { flex: none; }
 .stage-actions { display: flex; gap: 8px; margin-left: auto; }
 .stage-bar .status { min-width: 0; margin: 0; font-size: 12px; }
+.workspace-status {
+  flex: none;
+  max-height: min(180px, 30vh);
+  margin: 0 0 12px;
+  padding: 10px 16px;
+  overflow: auto;
+  white-space: pre-line;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
 .stage-content { flex: 1; min-height: 0; overflow: auto; }
 .panel { padding: 22px 24px; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
 #article-workspace > .panel { padding-inline: 16px; }
