@@ -13,7 +13,7 @@ import { checkZhihuArticle, publishZhihuDraft } from '../dist/zhihu-publish.js'
 import { Weibo, findWeiboPublishedUrl, isWeiboSsoCallback, weiboArticleUrl, weiboDraftUrl, weiboEditor, weiboHistoryUrl } from '../dist/weibo.js'
 import { checkWeiboArticle, publishWeiboDraft } from '../dist/weibo-publish.js'
 import { chromiumUserAgent, publicationUrlStatus } from '../dist/browser.js'
-import { bilibiliHome, checkBilibiliAccount, isBilibiliLoginCallback } from '../dist/bilibili.js'
+import { Bilibili, bilibiliEditorScript, bilibiliHome, bilibiliPublishEndpoint, checkBilibiliAccount, isBilibiliLoginCallback, watchBilibiliSubmission } from '../dist/bilibili.js'
 import { checkDoubanAccount, Douban, doubanAccountUrl, doubanArticleUrl, doubanDraftFingerprint, doubanDraftUrl } from '../dist/douban.js'
 import { checkJianshuAccount, Jianshu, jianshuArticleUrl, jianshuDraftUrl, jianshuHome } from '../dist/jianshu.js'
 import { blockingPublication, canCheckJuejinAudit, canOpenDraft, clearPublishedRun, publishMissingPlatforms, TaskStore, taskSummary } from '../dist/tasks.js'
@@ -422,8 +422,8 @@ test('publishes only eligible platforms, keeps going after failures, and include
   const states = (outcomes) => outcomes.map(({ state }) => state)
 
   assert.equal(blockingPublication(task.runs, 'weibo'), published)
-  assert.deepEqual(states(await batch(() => ({ loginRequired: true }))), ['login-required', 'already-published', 'login-required', 'login-required', 'login-required'])
-  assert.deepEqual(attempts, ['zhihu', 'juejin', 'jianshu', 'douban'])
+  assert.deepEqual(states(await batch(() => ({ loginRequired: true }))), ['login-required', 'already-published', 'login-required', 'login-required', 'login-required', 'login-required'])
+  assert.deepEqual(attempts, ['zhihu', 'juejin', 'jianshu', 'douban', 'bilibili'])
 
   task.runs = clearPublishedRun(task.runs, published)
   assert.deepEqual(task.runs, [zhihuFailure])
@@ -433,17 +433,18 @@ test('publishes only eligible platforms, keeps going after failures, and include
     if (platform === 'juejin') return { saved: true, publishNotice: '请补齐分类和标签。' }
     return { published: true }
   })
-  assert.deepEqual(states(retried), ['failed', 'published', 'saved', 'published', 'published'])
+  assert.deepEqual(states(retried), ['failed', 'published', 'saved', 'published', 'published', 'published'])
   assert.equal(retried[0].detail, '连接失败')
-  assert.deepEqual(attempts, ['zhihu', 'weibo', 'juejin', 'jianshu', 'douban'])
+  assert.deepEqual(attempts, ['zhihu', 'weibo', 'juejin', 'jianshu', 'douban', 'bilibili'])
 
   task.runs = [{ ...zhihuFailure, state: 'publish-uncertain' }, published]
   attempts.length = 0
   task.runs.push({ platform: 'juejin', state: 'publish-uncertain' })
   task.runs.push({ platform: 'jianshu', state: 'publish-uncertain' })
   task.runs.push({ platform: 'douban', state: 'publish-uncertain' })
+  task.runs.push({ platform: 'bilibili', state: 'publish-uncertain', bilibiliAudit: 'reviewing' })
   assert.deepEqual(states(await batch(() => assert.fail('unexpected publication'))),
-    ['needs-check', 'already-published', 'needs-check', 'needs-check', 'needs-check'])
+    ['needs-check', 'already-published', 'needs-check', 'needs-check', 'needs-check', 'reviewing'])
   assert.deepEqual(attempts, [])
 })
 
@@ -1569,4 +1570,170 @@ test('does not create a new draft for authorization errors or loop when a new dr
   })
   await assert.rejects(missing.saveDraft('标题', '<p>正文</p>', '111', async () => {}), /刚创建的草稿无法写入/)
   assert.equal(requests, 4)
+})
+
+test('saves and verifies the same Bilibili draft, including the position and identity of its pictures', async () => {
+  const owner = '32'
+  const image = 'https://i0.hdslb.com/bfs/new_dyn/test.png'
+  const content = { paragraphs: [
+    { para_type: 1, text: { nodes: [{ node_type: 1, word: { words: '图片前' } }] } },
+    { para_type: 2, pic: { style: 0, pics: [{ url: image, width: 100, height: 100, size: 2 }] } },
+    { para_type: 1, text: { nodes: [{ node_type: 1, word: { words: '图片后' } }] } },
+  ] }
+  let draft
+  let alter = false
+  let failUpload = false
+  let quota = false
+  let consumed = false
+  const saves = []
+  const json = (data, code = 0) => Response.json({ code, data })
+  const request = async (address, init) => {
+    const url = new URL(address)
+    if (url.pathname.endsWith('/nav')) return json({ mid: owner, uname: '测试账号', isLogin: true })
+    if (url.pathname.endsWith('/upload_bfs')) {
+      assert.equal(init.body.get('csrf'), 'test-token')
+      assert.equal(await init.body.get('file_up').text(), 'local bytes')
+      return failUpload ? json({}, 4125014) : json({ image_url: image, image_width: 100, image_height: 100, image_size: 2 })
+    }
+    if (url.pathname.endsWith('/draft/add')) {
+      assert.equal(url.searchParams.get('csrf'), 'test-token')
+      draft = { ...JSON.parse(init.body).arg, article_id: 73 }
+      saves.push(JSON.parse(init.body).arg.article_id)
+      return json({ article_id: 73 })
+    }
+    if (url.pathname.endsWith('/opus_init_check')) {
+      assert.equal(url.searchParams.get('draft_id'), '73')
+      assert.equal(init.method, 'GET')
+      return json({ verify: { post_count_exceeded: quota ? { result: 1 } : {} } })
+    }
+    assert.equal(url.pathname, '/x/dynamic/feed/article/draft/view')
+    assert.equal(url.searchParams.get('article_id'), '73')
+    if (consumed) return json({}, 47030)
+    const stored = structuredClone(draft)
+    if (alter) stored.opus.content.paragraphs.reverse()
+    return json({ draft: stored })
+  }
+  const bili = new Bilibili(request, async () => assert.fail('unexpected public query'), async () => 'test-token')
+  const picture = await bili.upload(owner, new Blob(['local bytes'], { type: 'image/png' }))
+  assert.equal(picture.url, image)
+  failUpload = true
+  await assert.rejects(bili.upload(owner, new Blob(['local bytes'], { type: 'image/png' })), /图片上传失败/)
+  assert.deepEqual(saves, [])
+  const events = []
+  const stored = await bili.saveDraft(owner, '测试草稿', content, undefined, async (id) => events.push(id))
+  assert.equal(stored.id, '73')
+  assert.ok(await bili.verifyDraft(owner, stored.id, stored.fingerprint))
+  assert.equal(await bili.isSavedQuotaDraft(owner, stored.id, stored.fingerprint), false)
+  quota = true
+  assert.equal(await bili.isSavedQuotaDraft(owner, stored.id, stored.fingerprint), true)
+  consumed = true
+  assert.equal(await bili.isSavedQuotaDraft(owner, stored.id, stored.fingerprint), false)
+  consumed = false
+  alter = true
+  assert.equal(await bili.isSavedQuotaDraft(owner, stored.id, stored.fingerprint), false)
+  await assert.rejects(bili.saveDraft(owner, '测试草稿', content, stored.id, async (id) => events.push(id)), /草稿回读/)
+  assert.deepEqual(saves, [undefined, 73])
+  assert.deepEqual(events, ['73', '73'])
+  await assert.rejects(bili.draft('33', stored.id), /哔哩哔哩账号/)
+})
+
+test('tracks Bilibili submissions by exact draft ID and keeps interrupted submissions blocked', async () => {
+  const dynId = '990837702600492002'
+  const client = Object.assign(new EventEmitter(), {
+    attached: false,
+    attach() { this.attached = true },
+    detach() { this.attached = false },
+    isAttached() { return this.attached },
+    async sendCommand(command) {
+      if (command === 'Network.getResponseBody') return { body: JSON.stringify({ code: 0, data: { dyn_id_str: dynId, dyn_rid: 89 } }) }
+    },
+  })
+  const watch = await watchBilibiliSubmission(client, '73')
+  const send = (requestId, draft) => client.emit('message', null, 'Network.requestWillBeSent', {
+    requestId, request: { url: bilibiliPublishEndpoint + '?csrf=unused', method: 'POST', postData: JSON.stringify({ draft_id_str: draft }) },
+  })
+  const finish = (requestId) => client.emit('message', null, 'Network.loadingFinished', { requestId })
+  send('other', '74')
+  finish('other')
+  await Promise.resolve()
+  assert.equal(watch.result(), undefined)
+  send('expected', '73')
+  assert.equal(watch.mayHaveDispatched(), true)
+  assert.equal(watch.result(), undefined)
+  const pending = { platform: 'bilibili', draftId: '73', state: 'publish-uncertain', manualHandoff: true }
+  assert.equal(blockingPublication([pending], 'bilibili'), pending)
+  assert.equal(canOpenDraft(pending, [pending]), false)
+  finish('expected')
+  await Promise.resolve()
+  assert.deepEqual(watch.result(), { code: 0, id: dynId, articleId: '89' })
+  watch.close()
+  assert.equal(client.isAttached(), false)
+})
+
+test('distinguishes Bilibili reviewing, rejected, and matching public posts', async () => {
+  const id = '990837702600492002'
+  let state = 1
+  let privatePub = 0
+  let publicOwner = '32'
+  const json = (data, code = 0) => Response.json({ code, data })
+  const bili = new Bilibili(async (address) => {
+    const { pathname, searchParams } = new URL(address)
+    if (pathname.endsWith('/nav')) return json({ mid: '32', uname: '测试账号', isLogin: true })
+    if (pathname.endsWith('/creationlist')) {
+      return json({ items: [{ dyn_id: id, rid: 89, filter_group: { filter_type: state } }], has_more: false })
+    }
+    assert.equal(pathname, '/x/article/creative/article/view')
+    assert.equal(searchParams.get('aid'), '89')
+    return json({ id: 89, dyn_id_str: id, private_pub: privatePub, title: '测试稿件', state: 0, publish_time: 1234567890 })
+  }, async (address, init) => {
+    assert.equal(init.credentials, 'omit')
+    const { pathname, searchParams } = new URL(address)
+    if (pathname.endsWith('/detail')) return json({}, -352)
+    assert.equal(pathname, '/x/article/viewinfo')
+    assert.equal(searchParams.get('id'), '89')
+    return json({ mid: publicOwner, title: '测试稿件' })
+  }, async () => undefined)
+  assert.deepEqual(await bili.publication('32', id), { audit: 'reviewing' })
+  assert.deepEqual(await bili.publication('32', undefined, '89'), { audit: 'reviewing' })
+  state = 3
+  assert.deepEqual(await bili.publication('32', id), { audit: 'rejected' })
+  assert.equal(await bili.publication('32', '990837702600492001'), undefined)
+  state = 2
+  assert.deepEqual(await bili.publication('32', id), { url: bilibiliHome + 'opus/' + id, articleId: '89' })
+  publicOwner = '33'
+  assert.equal(await bili.publication('32', id), undefined)
+  publicOwner = '32'
+  privatePub = 1
+  assert.equal(await bili.publication('32', id), undefined)
+})
+
+test('clicks the Bilibili editor only for the checked draft before the submission deadline', () => {
+  const title = '已回读标题'
+  let clicks = 0
+  class Element {
+    constructor(children) { this.childNodes = children }
+    matches() { return false }
+  }
+  const text = { nodeType: 3, textContent: '已回读正文' }
+  const editor = new Element([text])
+  const textarea = { value: title }
+  const button = { disabled: false, textContent: '发布', getClientRects: () => [1], click: () => { clicks++ } }
+  const location = { origin: 'https://member.bilibili.com', pathname: '/york/read-editor', search: '?aid=73' }
+  const context = {
+    Node: { TEXT_NODE: 3 }, Element, HTMLImageElement: class {}, URLSearchParams, location,
+    document: { querySelector: (selector) => selector === '.eva3-editor' ? editor : textarea, querySelectorAll: () => [button] },
+  }
+  const page = runInNewContext(bilibiliEditorScript('73'), context)
+  assert.equal(page.title, title)
+  assert.equal(clicks, 0)
+  const approved = { ...page, deadline: Date.now() + 2000 }
+  runInNewContext(bilibiliEditorScript('72', approved), context)
+  runInNewContext(bilibiliEditorScript('73', { ...approved, deadline: 0 }), context)
+  assert.equal(clicks, 0)
+  text.textContent = '被修改的正文'
+  runInNewContext(bilibiliEditorScript('73', approved), context)
+  assert.equal(clicks, 0)
+  text.textContent = '已回读正文'
+  runInNewContext(bilibiliEditorScript('73', approved), context)
+  assert.equal(clicks, 1)
 })

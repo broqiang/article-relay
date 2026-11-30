@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { bilibiliHome, bilibiliLoginUrl, checkBilibiliAccount, isBilibiliLoginCallback } from './bilibili.js'
+import { Bilibili, bilibiliArticleUrl, bilibiliContent, bilibiliCreator, bilibiliDraftUrl, bilibiliEditorMatches, bilibiliEditorScript,
+  bilibiliEditorTimeout, bilibiliHome, bilibiliLoginUrl, bilibiliManagement, bilibiliQuotaNotice, bilibiliSubmissionRejected, isBilibiliLoginCallback,
+  watchBilibiliSubmission, type BilibiliSubmission } from './bilibili.js'
 import { chromiumUserAgent, publicationUrlStatus } from './browser.js'
 import { checkDoubanAccount, Douban, doubanAccountUrl, doubanArticleUrl, doubanContentScript, doubanDraftFingerprint, doubanDraftUrl, doubanPublishedEvidenceScript, doubanPublishEndpoint } from './douban.js'
 import { Jianshu, jianshuArticleUrl, jianshuDraftUrl, jianshuHome, jianshuLoginUrl, sameJianshuRichText } from './jianshu.js'
@@ -175,6 +177,12 @@ async function createWindow(): Promise<void> {
   const bilibiliView = siteView(bilibiliSession, [
     new URL(bilibiliLoginUrl).origin, new URL(bilibiliHome).origin,
   ], true, isBilibiliLoginCallback)
+  const bilibiliEditorView = siteView(bilibiliSession, [bilibiliCreator, new URL(bilibiliHome).origin], false)
+  const bilibiliManagementView = siteView(bilibiliSession, [bilibiliCreator, new URL(bilibiliHome).origin])
+  const bilibiliPublicSession = session.fromPartition('bilibili-public')
+  bilibiliPublicSession.setUserAgent(chromiumUserAgent(bilibiliPublicSession.getUserAgent()))
+  const bilibili = new Bilibili((url, init) => bilibiliSession.fetch(url, init), (url, init) => bilibiliPublicSession.fetch(url, init),
+    async () => (await bilibiliSession.cookies.get({ url: 'https://api.bilibili.com/', name: 'bili_jct' }))[0]?.value)
   const doubanSession = session.fromPartition('persist:douban')
   const doubanView = siteView(doubanSession, [new URL(doubanAccountUrl).origin, 'https://www.douban.com'])
   const doubanEditorView = siteView(doubanSession, ['https://www.douban.com', new URL(doubanAccountUrl).origin], false)
@@ -199,11 +207,12 @@ async function createWindow(): Promise<void> {
         new URL(details.url).pathname === '/content_api/v1/article/publish') observeJuejinDispatch?.()
     callback({})
   })
-  const publicationSites = { zhihu, weibo, juejin, jianshu, douban }
-  const publicationSessions = { zhihu: zhihuSession, weibo: weiboSession, juejin: juejinSession, jianshu: jianshuSession, douban: doubanSession }
-  const publicationViews = { zhihu: zhihuView, weibo: weiboView, juejin: juejinView, jianshu: jianshuView, douban: doubanView }
+  const publicationSites = { zhihu, weibo, juejin, jianshu, douban, bilibili }
+  const publicationSessions = { zhihu: zhihuSession, weibo: weiboSession, juejin: juejinSession, jianshu: jianshuSession, douban: doubanSession, bilibili: bilibiliSession }
+  const publicationViews = { zhihu: zhihuView, weibo: weiboView, juejin: juejinView, jianshu: jianshuView, douban: doubanView, bilibili: bilibiliEditorView }
   let activeView: WebContentsView | undefined
   let activeDraft: { taskId: string; runId: string } | undefined
+  let bilibiliManual: { runId: string; draftId: string; watch: Awaited<ReturnType<typeof watchBilibiliSubmission>> } | undefined
   let doubanManualRequest: { id: number; runId: string } | undefined
   let doubanManualSubmission: { runId: string; completedAt: number } | undefined
   const doubanManualLinks = new Map<string, string>()
@@ -569,6 +578,31 @@ async function createWindow(): Promise<void> {
 
   async function refreshPublication(taskId: string, run: SyncRun & { draftId: string }, manual: boolean) {
     assertPlatformEnabled(run.platform)
+    if (run.platform === 'bilibili') {
+      const reply = bilibiliManual?.runId === run.id ? bilibiliManual.watch.result() : undefined
+      if (reply?.code === 0 && (reply.id || reply.articleId)) {
+        run = { ...run, bilibiliPostId: reply.id, articleId: reply.articleId }
+        await writeRun(taskId, run)
+      }
+      const checked = await bilibili.publication(run.owner, run.bilibiliPostId, run.articleId).catch(() => undefined)
+      if (checked?.url) return recordPublished(taskId, {
+        ...run, bilibiliAudit: undefined, articleId: checked.articleId ?? run.articleId,
+      }, checked.url)
+      if (run.manualHandoff && !run.bilibiliPostId && !run.articleId && !run.bilibiliAudit && reply?.code !== 0 &&
+          bilibiliManual?.runId !== run.id &&
+          await bilibili.isSavedQuotaDraft(run.owner, run.draftId, run.bilibiliFingerprint).catch(() => false)) {
+        await writeRun(taskId, { ...run, state: 'saved', manualHandoff: undefined, error: bilibiliQuotaNotice })
+        return { checkNotice: bilibiliQuotaNotice }
+      }
+      const audit = checked?.audit ?? run.bilibiliAudit
+      const notice = audit === 'reviewing' ? '哔哩哔哩已收稿，正在审核。' :
+        audit === 'rejected' ? '哔哩哔哩专栏审核未通过，请在图文管理查看。' :
+          '哔哩哔哩发布结果待核对，请在图文管理查看。'
+      if (audit !== run.bilibiliAudit || notice !== run.error) {
+        await writeRun(taskId, { ...run, bilibiliAudit: audit, error: notice })
+      }
+      return { checkNotice: notice, reviewing: audit === 'reviewing' }
+    }
     if (run.platform === 'douban') {
       const url = doubanArticleUrl(run.doubanCandidateUrl ?? doubanManualLinks.get(run.id))
       if (url && await douban.publicArticle(url, run.owner)) {
@@ -642,6 +676,7 @@ async function createWindow(): Promise<void> {
     await requireOwner()
     let url: string | undefined
     if (run.platform === 'douban') url = doubanArticleUrl(run.publishedUrl)
+    if (run.platform === 'bilibili') url = bilibiliArticleUrl(run.publishedUrl)
     if (run.platform === 'jianshu') url = jianshuArticleUrl(run.publishedUrl ?? '')
     if (run.platform === 'weibo') url = weiboArticleUrl(run.publishedUrl ?? '') || (await checkWeiboHistory(run))?.url
     if (run.platform === 'zhihu') url = articleUrl(run.draftId)
@@ -652,13 +687,17 @@ async function createWindow(): Promise<void> {
     if (!url) throw new Error(run.platform === 'weibo' ? '没有可核对的微博文章链接，请先补录链接。' :
       `没有可核对的${name}文章链接，请先核对发布结果。`)
     const siteSession = publicationSessions[run.platform]
-    const missing = run.platform === 'juejin' ? await juejin.articleMissing(juejinArticleId(url)!) :
+    const bilibiliStatus = run.platform === 'bilibili' ? (run.articleId ? await bilibili.publicArticle(run.owner, run.articleId) :
+      await bilibili.publicPost(run.owner, new URL(url).pathname.split('/').pop()!)) : undefined
+    const missing = run.platform === 'bilibili' ? bilibiliStatus === 'missing' :
+      run.platform === 'juejin' ? await juejin.articleMissing(juejinArticleId(url)!) :
       await publicationUrlStatus((address, init) => siteSession.fetch(address, init), url) === 'missing'
     if (!missing) {
       const exists = run.platform === 'weibo'
         ? await checkWeiboArticle(weiboView.webContents, url, run.articleTitle ?? '', run.owner)
         : run.platform === 'juejin'
           ? await juejin.publicArticle(juejinArticleId(url)!, run.draftId).catch(() => false)
+          : run.platform === 'bilibili' ? bilibiliStatus === 'published'
           : run.platform === 'douban' ? await douban.publicArticle(url, run.owner)
           : run.platform === 'jianshu'
             ? (await jianshu.publication(run.owner, jianshuDraft(run)).catch(() => undefined))?.url === url
@@ -764,9 +803,81 @@ async function createWindow(): Promise<void> {
     return { saved, publishNotice: notice }
   }
 
+  async function publishSavedBilibili(taskId: string, run: SyncRun & { draftId: string }) {
+    const saved = async (notice: string) => {
+      await writeRun(taskId, { ...run, state: 'saved', finishedAt: new Date().toISOString(), error: notice })
+      return { saved: true, publishNotice: notice }
+    }
+    if (!await bilibili.verifyDraft(run.owner, run.draftId, run.bilibiliFingerprint)) {
+      const draft = await bilibili.draft(run.owner, run.draftId)
+      const notice = '哔哩哔哩草稿已失效或内容有变动。点击「重试发布」可重新同步。'
+      await writeRun(taskId, { ...run, state: 'failed', draftMissing: !draft, finishedAt: new Date().toISOString(), error: notice })
+      return { publishNotice: notice }
+    }
+    if (await bilibili.draftQuotaReached(run.owner, run.draftId).catch(() => false)) return saved(bilibiliQuotaNotice)
+
+    const contents = bilibiliEditorView.webContents
+    type Page = { title: string; segments: string[]; enabled: boolean }
+    let page: Page | undefined
+    show()
+    resizeBrowser(bilibiliEditorView)
+    try {
+      await bilibiliEditorTimeout(contents.loadURL(bilibiliDraftUrl(run.draftId)), 15_000)
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline) {
+        page = await bilibiliEditorTimeout(contents.executeJavaScript(bilibiliEditorScript(run.draftId)), 2_000)
+        if (page && bilibiliEditorMatches(run.bilibiliFingerprint!, page)) break
+        await delay(500)
+      }
+    } catch {
+      return saved('哔哩哔哩编辑器暂时无法加载，可打开草稿检查。')
+    }
+    if (!page || !bilibiliEditorMatches(run.bilibiliFingerprint!, page)) {
+      return saved('哔哩哔哩编辑器内的标题、正文或图片未能核对一致，可打开草稿检查。')
+    }
+    if (!page.enabled) return saved('哔哩哔哩编辑器暂时无法提交，可打开草稿查看平台提示。')
+    if ((await bilibili.account())?.id !== run.owner) throw new Error('请先登录保存这份草稿的哔哩哔哩账号。')
+    if (bilibiliManual) {
+      bilibiliManual.watch.close()
+      bilibiliManual = undefined
+    }
+    const watch = await watchBilibiliSubmission(contents.debugger, run.draftId)
+      .catch(() => undefined)
+    if (!watch) return saved('暂时无法监听哔哩哔哩投稿结果，可打开草稿检查。')
+    let reply: BilibiliSubmission | undefined
+    let editorStopped = false
+    try {
+      await writeRun(taskId, { ...run, state: 'publishing', finishedAt: undefined, error: undefined })
+      progress(taskId, '正在提交哔哩哔哩专栏…')
+      const deadline = Date.now() + 2_000
+      await bilibiliEditorTimeout(contents.executeJavaScript(bilibiliEditorScript(run.draftId, { ...page, deadline }), true), 2_000)
+      for (let i = 0; i < 24; i++) {
+        reply = watch.result()
+        if (reply?.code === 0 || (reply?.code !== -352 && bilibiliSubmissionRejected(reply))) break
+        await delay(500)
+      }
+    } catch {
+      // 可能已经发出提交请求，继续核对。
+    } finally {
+      editorStopped = await bilibiliEditorTimeout(contents.loadURL('about:blank'), 2_000).then(() => true, () => false)
+      reply = watch.result()
+      watch.close()
+    }
+    if ((editorStopped && !watch.mayHaveDispatched()) || bilibiliSubmissionRejected(reply)) {
+      return saved('哔哩哔哩草稿已保存，可打开草稿处理平台提示后提交。')
+    }
+    run = { ...run, bilibiliPostId: reply?.id, articleId: reply?.articleId,
+      state: 'publish-uncertain', finishedAt: new Date().toISOString(), error: '正在核对哔哩哔哩稿件状态。' }
+    await writeRun(taskId, run)
+    const checked = await refreshPublication(taskId, run, false)
+    if ('published' in checked) return checked
+    return { publishNotice: checked.checkNotice, reviewing: 'reviewing' in checked && checked.reviewing }
+  }
+
   async function publishSaved(taskId: string, run: SyncRun & { draftId: string }, defaults?: JuejinDefaults) {
     assertCanPublish(tasks.get(taskId), run.platform)
     if (run.platform === 'douban') return publishSavedDouban(taskId, run)
+    if (run.platform === 'bilibili') return publishSavedBilibili(taskId, run)
     await writeRun(taskId, { ...run, state: 'publishing', finishedAt: undefined, error: undefined })
     const name = platformNames[run.platform]
     progress(taskId, `正在提交${name}文章…`)
@@ -881,7 +992,22 @@ async function createWindow(): Promise<void> {
         await writeRun(task.id, run, missingId)
         if (missingId) progress(task.id, `原草稿已失效，正在新建${name}草稿…`)
       }
-      if (platform === 'douban') {
+      if (platform === 'bilibili') {
+        const pictures = new Map<string, Awaited<ReturnType<typeof bilibili.upload>>>()
+        const sources = [...new Set(article.images)]
+        for (const [index, source] of sources.entries()) {
+          uploading(index + 1, sources.length)
+          pictures.set(source, await bilibili.upload(account.id, await readImage(source)))
+        }
+        const content = await window.webContents.executeJavaScript(
+          `(${bilibiliContent.toString()})(${JSON.stringify(article.html)}, ${JSON.stringify(article.images.map((source) => pictures.get(source)))})`)
+        const reuse = existing && await bilibili.draft(account.id, existing) ? existing : undefined
+        if (existing && !reuse) await saveProgress()
+        progress(task.id, '正在保存哔哩哔哩专栏草稿…')
+        const draft = await bilibili.saveDraft(account.id, article.title, content, reuse, saveProgress)
+        draftId = draft.id
+        run = { ...run, bilibiliFingerprint: draft.fingerprint }
+      } else if (platform === 'douban') {
         progress(task.id, '正在同步豆瓣日记草稿…')
         const draft = await douban.saveDraft(account.id, article, existing, saveProgress, readImage, uploading,
           (html, images) => window.webContents.executeJavaScript(doubanContentScript(html, images)))
@@ -1030,12 +1156,12 @@ async function createWindow(): Promise<void> {
         if ((error as NodeJS.ErrnoException).code !== 'ERR_ABORTED') throw error
       }
     },
-    'relay:account': async ({ platform }: { platform?: Platform | 'bilibili' } = {}) => {
+    'relay:account': async ({ platform }: { platform?: Platform } = {}) => {
       if (platform === 'douban') {
         return { signedIn: await checkDoubanAccount(doubanSession, (options) => net.request(options)) }
       }
       if (platform === 'bilibili') {
-        const account = await checkBilibiliAccount((url, init) => bilibiliSession.fetch(url, init))
+        const account = await bilibili.account()
         return { name: account?.name ?? null }
       }
       const adapter = publicationSites[publicationPlatform({ platform })]
@@ -1088,8 +1214,30 @@ async function createWindow(): Promise<void> {
         await failImport(task.id, error)
       }
     }),
-    'relay:hide-browser': (action?: Action) => {
+    'relay:hide-browser': async (action?: Action) => {
       const draft = action?.returnFromDraft ? activeDraft : undefined
+      const handoff = draft && bilibiliManual?.runId === draft.runId ? bilibiliManual : undefined
+      if (draft && handoff) {
+        await serial(async () => {
+          show()
+          const contents = bilibiliEditorView.webContents
+          const stopped = await bilibiliEditorTimeout(contents.loadURL('about:blank'), 2_000).then(() => true, () => false)
+          const run = tasks.get(draft.taskId).runs.find(({ id }) => draft.runId === id)
+          if (run?.state === 'publish-uncertain') {
+            const reply = handoff.watch.result()
+            const rejected = bilibiliSubmissionRejected(reply)
+            if ((stopped && !handoff.watch.mayHaveDispatched()) || rejected) {
+              const quotaReached = await bilibili.draftQuotaReached(run.owner, handoff.draftId).catch(() => false)
+              await writeRun(draft.taskId, { ...run, state: 'saved', manualHandoff: undefined,
+                error: quotaReached ? bilibiliQuotaNotice : '哔哩哔哩草稿已保存，可继续处理。' })
+            } else if (reply?.code === 0 && (reply.id || reply.articleId)) {
+              await writeRun(draft.taskId, { ...run, bilibiliPostId: reply.id, articleId: reply.articleId })
+            }
+          }
+          handoff.watch.close()
+          bilibiliManual = undefined
+        })
+      }
       show()
       if (draft) void refreshAfterDraft(draft).catch(() => {})
     },
@@ -1104,6 +1252,30 @@ async function createWindow(): Promise<void> {
       const account = await publicationSites[run.platform].account()
       if (!account || run.owner !== account.id) {
         throw new Error(`请先登录保存这份草稿的${name}账号。`)
+      }
+      if (run.platform === 'bilibili') {
+        if (!await bilibili.draft(run.owner, run.draftId)) throw new Error('这份哔哩哔哩草稿已失效，请在图文管理核对。')
+        const contents = bilibiliEditorView.webContents
+        bilibiliManual?.watch.close()
+        await bilibiliEditorTimeout(contents.loadURL(bilibiliDraftUrl(run.draftId)), 15_000)
+        const watch = await watchBilibiliSubmission(contents.debugger, run.draftId, (reply) => {
+          if (!reply.id && !reply.articleId) return
+          void serial(async () => {
+            const current = tasks.get(task.id).runs.find(({ id }) => id === run.id)
+            if (current?.state === 'publish-uncertain') {
+              await writeRun(task.id, { ...current, bilibiliPostId: reply.id, articleId: reply.articleId })
+            }
+          }).catch(() => { /* 返回工作区时再读取已监听到的结果。 */ })
+        })
+        bilibiliManual = { runId: run.id, draftId: run.draftId, watch }
+        if (run.state === 'saved') {
+          await writeRun(task.id, {
+            ...run, state: 'publish-uncertain', manualHandoff: true,
+            error: '已打开哔哩哔哩草稿。提交后请返回工作区刷新状态。',
+          })
+        }
+        show(bilibiliEditorView, '哔哩哔哩专栏草稿编辑器', { taskId: task.id, runId: run.id })
+        return
       }
       if (run.platform === 'douban') {
         if (run.doubanCandidateUrl || doubanManualLinks.has(run.id)) throw new Error('豆瓣已返回日记链接，请先刷新状态。')
@@ -1168,6 +1340,19 @@ async function createWindow(): Promise<void> {
     'relay:show-article': (action?: Action) => serial(async () => {
       const task = selectedTask(action)
       const run = articleRun(task, action?.runId)
+      if (run.platform === 'bilibili' && run.state === 'publish-uncertain' && action?.openOnly === true) {
+        const contents = bilibiliManagementView.webContents
+        show(bilibiliManagementView, '哔哩哔哩图文管理')
+        try {
+          await bilibiliEditorTimeout(contents.loadURL(bilibiliManagement), 15_000)
+        } catch (error) {
+          if (activeView !== bilibiliManagementView) return
+          if ((error as NodeJS.ErrnoException).code === 'ERR_ABORTED' && contents.getURL() === bilibiliManagement) return
+          show()
+          throw new Error('哔哩哔哩图文管理暂时无法打开，请稍后重试。')
+        }
+        return
+      }
       if (action?.openOnly !== true && (run.state === 'publish-uncertain' || (run.platform === 'weibo' && !run.publishedUrl))) {
         progress(task.id, `正在刷新${platformNames[run.platform]}发布状态…`)
         return refreshPublication(task.id, run, true)
@@ -1180,6 +1365,7 @@ async function createWindow(): Promise<void> {
       }
       const url = run.platform === 'weibo' ? weiboArticleUrl(run.publishedUrl ?? '') :
         run.platform === 'jianshu' ? jianshuArticleUrl(run.publishedUrl ?? '') :
+        run.platform === 'bilibili' ? bilibiliArticleUrl(run.publishedUrl) :
         run.platform === 'douban' ? doubanArticleUrl(run.publishedUrl) : articleUrl(run.draftId)
       if (!url) throw new Error('这次同步没有可查看的文章链接。')
       try {
@@ -1233,6 +1419,18 @@ async function createWindow(): Promise<void> {
           evidence: (html) => window.webContents.executeJavaScript(doubanPublishedEvidenceScript(html)),
         })) throw new Error('暂未核实该公开日记与草稿的账号、正文和图片一致，请检查链接。')
         return recordPublished(task.id, run, url)
+      }
+      if (run.platform === 'bilibili') {
+        if (run.state === 'published') return { publishedUrl: run.publishedUrl }
+        if (run.bilibiliPostId || run.articleId) return refreshPublication(task.id, run, true)
+        const url = bilibiliArticleUrl(action?.url)
+        if (!url || !run.bilibiliFingerprint) throw new Error('请输入有效的哔哩哔哩公开专栏链接。')
+        const id = new URL(url).pathname.split('/').pop()!
+        const checked = await bilibili.publication(run.owner, id, undefined, {
+          fingerprint: run.bilibiliFingerprint, startedAt: run.startedAt,
+        })
+        if (checked?.url !== url) throw new Error('暂未核实该公开专栏与草稿的账号、正文和图片一致。')
+        return recordPublished(task.id, { ...run, bilibiliPostId: id, articleId: checked.articleId, bilibiliAudit: undefined }, url)
       }
       if (run.platform === 'jianshu') {
         return run.state === 'published' ? { publishedUrl: run.publishedUrl } : refreshPublication(task.id, run, true)
@@ -1304,7 +1502,8 @@ async function createWindow(): Promise<void> {
     juejinSession.webRequest.onBeforeRequest(null)
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel)
     zhihuDraftCheckView?.webContents.close()
-    for (const view of [sourceView, zhihuView, weiboView, juejinView, jianshuView, doubanView, doubanEditorView, bilibiliView]) {
+    for (const view of [sourceView, zhihuView, weiboView, juejinView, jianshuView, doubanView, doubanEditorView,
+      bilibiliView, bilibiliEditorView, bilibiliManagementView]) {
       view.webContents.close()
     }
   })

@@ -6,13 +6,10 @@ const platforms = {
   juejin: { name: '掘金', icon: 'juejin.ico', open: () => relay.openJuejin() },
   jianshu: { name: '简书', icon: 'jianshu.ico', open: () => relay.openJianshu() },
   douban: { name: '豆瓣', icon: 'douban.ico', open: () => relay.openDouban() },
-}
-const platformEntries = Object.entries(platforms)
-const accountPlatforms = {
-  ...platforms,
   bilibili: { name: '哔哩哔哩', icon: 'bilibili.ico', open: () => relay.openBilibili() },
 }
-const accountEntries = Object.entries(accountPlatforms)
+const platformEntries = Object.entries(platforms)
+const accountEntries = platformEntries
 let enabledPlatforms = []
 const enabledEntries = () => platformEntries.filter(([id]) => enabledPlatforms.includes(id))
 const hasAccount = (id) => id === 'douban' || id === 'bilibili' || enabledPlatforms.includes(id)
@@ -121,7 +118,7 @@ function platformRun(runs) {
 }
 
 function runAudit(run) {
-  return run?.juejinAudit ?? run?.doubanAudit
+  return run?.juejinAudit ?? run?.doubanAudit ?? run?.bilibiliAudit
 }
 
 function runLabel(run) {
@@ -261,12 +258,13 @@ function publicationActions(task, id, run, canClearLocalHistory = false, current
       }
     })))
   }
-  if (run?.state === 'publish-uncertain' && run.platform === 'douban' && run.draftId && !run.doubanCandidateUrl) {
+  if (run?.state === 'publish-uncertain' && run.draftId &&
+      (id === 'douban' && !run.doubanCandidateUrl || id === 'bilibili' && !run.bilibiliPostId && !run.articleId)) {
     const verify = element('form', '', 'platform-actions')
     const input = element('input')
     input.type = 'url'
     input.required = true
-    input.placeholder = '公开的豆瓣日记链接'
+    input.placeholder = id === 'bilibili' ? '公开的哔哩哔哩专栏链接' : '公开的豆瓣日记链接'
     input.setAttribute('aria-label', input.placeholder)
     const submit = element('button', '核对链接', 'quiet')
     submit.prepend(buttonIcon('check'))
@@ -338,7 +336,7 @@ function publicationLinks(task, id, run) {
   const open = async () => {
     if (id === 'zhihu') {
       await showPublishResult(await relay.openZhihuArticle(task.id, run.id), id)
-    } else if (id === 'jianshu' || id === 'douban') {
+    } else if (id === 'jianshu' || id === 'douban' || id === 'bilibili') {
       await showPublishResult(await relay.showArticle(task.id, run.id), id)
     } else {
       await (id === 'weibo' ? relay.openWeiboResult(task.id, run.id) : relay.openJuejinResult(task.id, run.id))
@@ -356,6 +354,9 @@ function publicationLinks(task, id, run) {
   }
   if (id === 'douban' && pending && !run.doubanCandidateUrl) {
     links.append(button('document', '打开我的豆瓣', 'quiet', () => void runAction(() => relay.openDoubanResult(task.id, run.id))))
+  }
+  if (id === 'bilibili' && pending) {
+    links.append(button('document', '打开哔哩哔哩图文管理', 'quiet', () => void runAction(() => relay.openBilibiliResult(task.id, run.id))))
   }
   if (pending && zhihuUrl) line('核对链接', platformLink(zhihuUrl, zhihuUrl, open))
   if (id === 'weibo' && !url && run?.draftId && (pending || published)) {
@@ -409,8 +410,11 @@ function renderPlatforms(task) {
     const details = element('div', '', 'publication-details')
     details.append(header, publicationLinks(task, id, current))
 
+    const audit = runAudit(current)
+    const needsAttention = audit === 'reviewing' || (id === 'bilibili' && audit !== 'rejected' &&
+      (state === 'saved' || state === 'publish-uncertain'))
     if (current?.error && state !== 'published') details.append(element('p', current.error,
-      `platform-note ${runAudit(current) === 'reviewing' ? 'muted' : 'run-error'}`))
+      `platform-note ${needsAttention ? 'muted' : 'run-error'}`))
     if (id === 'juejin' && state === 'publish-uncertain' && current.draftId && !current.draftMissing) {
       if (current.juejinAudit !== 'rejected') {
         details.append(element('p', current.juejinAutoCheckStopped ? '手动核对后已停止自动核对，可继续刷新状态。' :
@@ -536,7 +540,7 @@ async function checkAccount(id) {
 async function openAccount(id) {
   screen = 'accounts'
   message('登录后点击「返回账号列表」检查登录状态。')
-  await accountPlatforms[id].open()
+  await platforms[id].open()
 }
 
 function juejinSettingsMessage(text, error = false) {

@@ -21,7 +21,7 @@ contextBridge.exposeInMainWorld('relay', {
   getJuejinDefaults: () => ipcRenderer.invoke('relay:juejin-defaults'),
   searchJuejinTags: (owner: string, query: string) => ipcRenderer.invoke('relay:juejin-tags', { owner, query }),
   saveJuejinDefaults: (owner: string, defaults: JuejinDefaults) => ipcRenderer.invoke('relay:save-juejin-defaults', { owner, defaults }),
-  checkAccount: (platform?: RelayPlatform | 'bilibili') => platform
+  checkAccount: (platform?: RelayPlatform) => platform
     ? ipcRenderer.invoke('relay:account', { platform }) : ipcRenderer.invoke('relay:account'),
   listTasks: () => ipcRenderer.invoke('relay:tasks'),
   deleteTask: (taskId: string) => ipcRenderer.invoke('relay:delete-task', { taskId }),
@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('relay', {
   publishAll: (taskId: string) => ipcRenderer.invoke('relay:publish-all', { taskId }),
   showArticle: (taskId: string, runId: string) => ipcRenderer.invoke('relay:show-article', { taskId, runId }),
   openZhihuArticle: (taskId: string, runId: string) => ipcRenderer.invoke('relay:show-article', { taskId, runId, openOnly: true }),
+  openBilibiliResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:show-article', { taskId, runId, openOnly: true }),
   openDoubanResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-douban-result', { taskId, runId }),
   openWeiboResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-weibo-result', { taskId, runId }),
   openJuejinResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-juejin-result', { taskId, runId }),
