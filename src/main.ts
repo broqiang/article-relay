@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { bilibiliHome, bilibiliLoginUrl, checkBilibiliAccount, isBilibiliLoginCallback } from './bilibili.js'
 import { chromiumUserAgent, publicationUrlStatus } from './browser.js'
 import { checkDoubanAccount, Douban, doubanAccountUrl, doubanArticleUrl, doubanContentScript, doubanDraftFingerprint, doubanDraftUrl, doubanPublishedEvidenceScript, doubanPublishEndpoint } from './douban.js'
 import { Jianshu, jianshuArticleUrl, jianshuDraftUrl, jianshuHome, jianshuLoginUrl, sameJianshuRichText } from './jianshu.js'
@@ -39,6 +40,7 @@ const workspaceAssets = new Map([
   ['/juejin.ico', 'image/vnd.microsoft.icon'],
   ['/jianshu.ico', 'image/vnd.microsoft.icon'],
   ['/douban.ico', 'image/vnd.microsoft.icon'],
+  ['/bilibili.ico', 'image/vnd.microsoft.icon'],
 ])
 
 async function hasUpdate(currentVersion: string): Promise<boolean> {
@@ -169,6 +171,10 @@ async function createWindow(): Promise<void> {
     new URL(jianshuHome).origin, 'https://open.weixin.qq.com', 'https://graph.qq.com',
   ])
   const jianshu = new Jianshu((url, init) => jianshuSession.fetch(url, init))
+  const bilibiliSession = session.fromPartition('persist:bilibili')
+  const bilibiliView = siteView(bilibiliSession, [
+    new URL(bilibiliLoginUrl).origin, new URL(bilibiliHome).origin,
+  ], true, isBilibiliLoginCallback)
   const doubanSession = session.fromPartition('persist:douban')
   const doubanView = siteView(doubanSession, [new URL(doubanAccountUrl).origin, 'https://www.douban.com'])
   const doubanEditorView = siteView(doubanSession, ['https://www.douban.com', new URL(doubanAccountUrl).origin], false)
@@ -1016,11 +1022,23 @@ async function createWindow(): Promise<void> {
         if ((error as NodeJS.ErrnoException).code !== 'ERR_ABORTED') throw error
       }
     },
-    'relay:account': async (action?: Action) => {
-      if (action?.platform === 'douban') {
+    'relay:open-bilibili': async () => {
+      show(bilibiliView, '哔哩哔哩账号')
+      try {
+        await bilibiliView.webContents.loadURL(bilibiliLoginUrl)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ERR_ABORTED') throw error
+      }
+    },
+    'relay:account': async ({ platform }: { platform?: Platform | 'bilibili' } = {}) => {
+      if (platform === 'douban') {
         return { signedIn: await checkDoubanAccount(doubanSession, (options) => net.request(options)) }
       }
-      const adapter = publicationSites[publicationPlatform(action)]
+      if (platform === 'bilibili') {
+        const account = await checkBilibiliAccount((url, init) => bilibiliSession.fetch(url, init))
+        return { name: account?.name ?? null }
+      }
+      const adapter = publicationSites[publicationPlatform({ platform })]
       return { name: (await adapter.account())?.name ?? null }
     },
     'relay:juejin-defaults': async () => {
@@ -1286,7 +1304,9 @@ async function createWindow(): Promise<void> {
     juejinSession.webRequest.onBeforeRequest(null)
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel)
     zhihuDraftCheckView?.webContents.close()
-    for (const view of [sourceView, zhihuView, weiboView, juejinView, jianshuView, doubanView, doubanEditorView]) view.webContents.close()
+    for (const view of [sourceView, zhihuView, weiboView, juejinView, jianshuView, doubanView, doubanEditorView, bilibiliView]) {
+      view.webContents.close()
+    }
   })
   await window.loadURL(workspaceUrl)
   const initialized = await window.webContents.executeJavaScript(`

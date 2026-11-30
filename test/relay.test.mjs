@@ -13,6 +13,7 @@ import { checkZhihuArticle, publishZhihuDraft } from '../dist/zhihu-publish.js'
 import { Weibo, findWeiboPublishedUrl, isWeiboSsoCallback, weiboArticleUrl, weiboDraftUrl, weiboEditor, weiboHistoryUrl } from '../dist/weibo.js'
 import { checkWeiboArticle, publishWeiboDraft } from '../dist/weibo-publish.js'
 import { chromiumUserAgent, publicationUrlStatus } from '../dist/browser.js'
+import { bilibiliHome, checkBilibiliAccount, isBilibiliLoginCallback } from '../dist/bilibili.js'
 import { checkDoubanAccount, Douban, doubanAccountUrl, doubanArticleUrl, doubanDraftFingerprint, doubanDraftUrl } from '../dist/douban.js'
 import { checkJianshuAccount, Jianshu, jianshuArticleUrl, jianshuDraftUrl, jianshuHome } from '../dist/jianshu.js'
 import { blockingPublication, canCheckJuejinAudit, canOpenDraft, clearPublishedRun, publishMissingPlatforms, TaskStore, taskSummary } from '../dist/tasks.js'
@@ -57,6 +58,7 @@ test('initializes the bridge without CommonJS exports in a sandboxed preload', a
   assert.equal(await bridge.openJuejin(), 'relay:open-juejin')
   assert.equal(await bridge.openJianshu(), 'relay:open-jianshu')
   assert.equal(await bridge.openDouban(), 'relay:open-douban')
+  assert.equal(await bridge.openBilibili(), 'relay:open-bilibili')
   assert.equal(await bridge.getJuejinDefaults(), 'relay:juejin-defaults')
   assert.equal(JSON.stringify(await bridge.searchJuejinTags('123', 'JavaScript')),
     '{"channel":"relay:juejin-tags","args":{"owner":"123","query":"JavaScript"}}')
@@ -65,6 +67,8 @@ test('initializes the bridge without CommonJS exports in a sandboxed preload', a
     '{"channel":"relay:account","args":{"platform":"jianshu"}}')
   assert.equal(JSON.stringify(await bridge.checkAccount('douban')),
     '{"channel":"relay:account","args":{"platform":"douban"}}')
+  assert.equal(JSON.stringify(await bridge.checkAccount('bilibili')),
+    '{"channel":"relay:account","args":{"platform":"bilibili"}}')
   assert.equal(JSON.stringify(await bridge.deleteTask('task')), '{"channel":"relay:delete-task","args":{"taskId":"task"}}')
   assert.equal(JSON.stringify(await bridge.deletePublication('task', 'run')), '{"channel":"relay:delete-publication","args":{"taskId":"task","runId":"run"}}')
   assert.equal(JSON.stringify(await bridge.publishAll('task')), '{"channel":"relay:publish-all","args":{"taskId":"task"}}')
@@ -89,6 +93,44 @@ test('initializes the bridge without CommonJS exports in a sandboxed preload', a
   weiboAccountChanged({ sender: 'internal event' }, '微博账号')
   weiboAccountChanged({ sender: 'internal event' }, null)
   assert.deepEqual(accounts, ['微博账号', null])
+})
+
+test('allows the HTTPS Bilibili cross-domain login callback paths only', () => {
+  for (const path of ['/x/passport-login/web/crossDomain', '/crossDomain']) {
+    assert.equal(isBilibiliLoginCallback(new URL(`https://passport.biligame.com${path}?gourl=${encodeURIComponent(bilibiliHome)}`)), true)
+  }
+  for (const url of [
+    'http://passport.biligame.com/crossDomain',
+    'https://passport.biligame.com:8443/crossDomain',
+    'https://passport.biligame.com.example.org/crossDomain',
+    'https://user@passport.biligame.com/crossDomain',
+    'https://passport.biligame.com/login',
+    'https://passport.biligame.com/crossDomain/other',
+  ]) {
+    assert.equal(isBilibiliLoginCallback(new URL(url)), false)
+  }
+})
+
+test('checks Bilibili account identity and distinguishes signed out from an unavailable status', async () => {
+  const probe = (body) => checkBilibiliAccount(async (url, options) => {
+    assert.equal(url, 'https://api.bilibili.com/x/web-interface/nav?build=0&mobi_app=web')
+    assert.equal(options.headers.Referer, bilibiliHome)
+    assert.equal(options.credentials, 'include')
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.redirect, 'error')
+    return Response.json(body)
+  })
+  assert.deepEqual(await probe({ code: 0, data: { isLogin: true, mid: 123, uname: '测试账号' } }),
+    { id: '123', name: '测试账号' })
+  assert.equal(await probe({ code: -101, data: { isLogin: false } }), null)
+  for (const body of [
+    { code: 0, data: { isLogin: true, uname: '测试账号' } },
+    { code: -101, data: { isLogin: true } },
+    { code: -352, data: { isLogin: false } },
+  ]) {
+    await assert.rejects(probe(body), /无法确认哔哩哔哩登录状态/)
+  }
+  await assert.rejects(checkBilibiliAccount(async () => new Response('<html>登录</html>')), /无法确认哔哩哔哩登录状态/)
 })
 
 test('checks the protected Douban account page and distinguishes login redirects from errors', async () => {

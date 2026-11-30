@@ -17,10 +17,11 @@ contextBridge.exposeInMainWorld('relay', {
   openJuejin: () => ipcRenderer.invoke('relay:open-juejin'),
   openJianshu: () => ipcRenderer.invoke('relay:open-jianshu'),
   openDouban: () => ipcRenderer.invoke('relay:open-douban'),
+  openBilibili: () => ipcRenderer.invoke('relay:open-bilibili'),
   getJuejinDefaults: () => ipcRenderer.invoke('relay:juejin-defaults'),
   searchJuejinTags: (owner: string, query: string) => ipcRenderer.invoke('relay:juejin-tags', { owner, query }),
   saveJuejinDefaults: (owner: string, defaults: JuejinDefaults) => ipcRenderer.invoke('relay:save-juejin-defaults', { owner, defaults }),
-  checkAccount: (platform?: RelayPlatform) => platform
+  checkAccount: (platform?: RelayPlatform | 'bilibili') => platform
     ? ipcRenderer.invoke('relay:account', { platform }) : ipcRenderer.invoke('relay:account'),
   listTasks: () => ipcRenderer.invoke('relay:tasks'),
   deleteTask: (taskId: string) => ipcRenderer.invoke('relay:delete-task', { taskId }),

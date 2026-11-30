@@ -8,10 +8,14 @@ const platforms = {
   douban: { name: '豆瓣', icon: 'douban.ico', open: () => relay.openDouban() },
 }
 const platformEntries = Object.entries(platforms)
-const accountEntries = platformEntries
+const accountPlatforms = {
+  ...platforms,
+  bilibili: { name: '哔哩哔哩', icon: 'bilibili.ico', open: () => relay.openBilibili() },
+}
+const accountEntries = Object.entries(accountPlatforms)
 let enabledPlatforms = []
 const enabledEntries = () => platformEntries.filter(([id]) => enabledPlatforms.includes(id))
-const hasAccount = (id) => id === 'douban' || enabledPlatforms.includes(id)
+const hasAccount = (id) => id === 'douban' || id === 'bilibili' || enabledPlatforms.includes(id)
 const availableAccounts = () => accountEntries.filter(([id]) => hasAccount(id))
 const importLabels = {
   pending: '待导入', reading: '读取中', paused: '待继续', downloading: '下载图片中', ready: '已导入', failed: '导入失败',
@@ -532,7 +536,7 @@ async function checkAccount(id) {
 async function openAccount(id) {
   screen = 'accounts'
   message('登录后点击「返回账号列表」检查登录状态。')
-  await platforms[id].open()
+  await accountPlatforms[id].open()
 }
 
 function juejinSettingsMessage(text, error = false) {
