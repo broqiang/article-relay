@@ -264,7 +264,12 @@ export class TaskStore {
 
   async enabledPlatforms(): Promise<Platform[]> {
     const content = await readOptional(join(this.root, 'publication-platforms.json'))
-    return content === undefined ? [...defaultPlatforms] : parseEnabledPlatforms(JSON.parse(content))
+    if (content === undefined) return [...defaultPlatforms]
+    const saved: unknown = JSON.parse(content)
+    if (!Array.isArray(saved) || saved.some((item) => typeof item !== 'string')) return parseEnabledPlatforms(saved)
+    // Saved settings may refer to a platform removed from a previous build.
+    const enabled = allPlatforms.filter((platform) => saved.includes(platform))
+    return enabled.length ? enabled : [...defaultPlatforms]
   }
 
   async saveEnabledPlatforms(value: unknown): Promise<Platform[]> {

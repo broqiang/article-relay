@@ -470,6 +470,12 @@ test('persists enabled platforms and includes only those platforms in batch publ
   assert.deepEqual(outcomes.map(({ platform, state }) => [platform, state]), [
     ['weibo', 'already-published'], ['jianshu', 'published'],
   ])
+
+  const settings = join(root, 'publication-platforms.json')
+  await writeFile(settings, JSON.stringify(['jianshu', 'retired-platform']))
+  assert.deepEqual(await reopened.enabledPlatforms(), ['jianshu'])
+  await writeFile(settings, JSON.stringify(['retired-platform']))
+  assert.deepEqual(await reopened.enabledPlatforms(), ['zhihu', 'weibo', 'juejin', 'douban'])
 })
 
 test('checks the Juejin account and reuses only its own draft with the saved publishing fields', async () => {
