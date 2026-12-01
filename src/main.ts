@@ -18,6 +18,8 @@ import { monitorJuejinPublishResponse, type JuejinPublishDiagnostic } from './ju
 import { parseSegmentfaultTags, readSegmentfaultEditorDraft, searchSegmentfaultTags, Segmentfault, segmentfaultArticleId, segmentfaultArticleUrl, segmentfaultDraftFingerprint,
   segmentfaultDraftUrl, segmentfaultLoginUrl, segmentfaultOrigin, segmentfaultPublishEndpoint, segmentfaultRepostFields,
   segmentfaultSubmission, watchSegmentfaultEditor, type SegmentfaultTag } from './segmentfault.js'
+import { Sspai, sspaiAccountUrl, sspaiArticleUrl, sspaiBodyEvidence, sspaiDraftUrl, sspaiManagementUrl, sspaiManualSubmission,
+  sspaiOrigin, sspaiSessionCookie, sspaiUpdateUrl, sspaiWeChatCallback } from './sspai.js'
 import { blockingPublication, canCheckJuejinAudit, canOpenDraft, clearPublishedRun, errorMessage, finishSegmentfaultManual,
   isLegacySegmentfaultDraftHandoff, platformNames, publishMissingPlatforms, restoreSegmentfaultDraft, TaskStore, type Platform, type SyncRun, type Task } from './tasks.js'
 import { inspectWeChatScript, wechatArticleUrl, type PageResult } from './wechat.js'
@@ -172,6 +174,13 @@ async function createWindow(): Promise<void> {
   const zhihuSession = session.fromPartition('persist:zhihu')
   const zhihuView = siteView(zhihuSession, zhihuOrigins, false)
   const zhihu = new Zhihu((url, init) => zhihuSession.fetch(url, init))
+  const sspaiSession = session.fromPartition('persist:sspai')
+  const sspaiView = siteView(sspaiSession, [sspaiOrigin, 'https://open.weixin.qq.com', 'https://api.weibo.com'], true,
+    (url) => `${url.origin}${url.pathname}` === sspaiWeChatCallback)
+  const sspaiEditorView = siteView(sspaiSession, [sspaiOrigin], false)
+  const sspaiPublicSession = session.fromPartition('sspai-public')
+  const sspai = new Sspai((url, init) => sspaiSession.fetch(url, init), (url, init) => sspaiPublicSession.fetch(url, init),
+    async () => (await sspaiSession.cookies.get({ url: sspaiOrigin, name: sspaiSessionCookie }))[0]?.value)
   const jianshuSession = session.fromPartition('persist:jianshu')
   const jianshuView = siteView(jianshuSession, [
     new URL(jianshuHome).origin, 'https://open.weixin.qq.com', 'https://graph.qq.com',
@@ -221,11 +230,42 @@ async function createWindow(): Promise<void> {
         new URL(details.url).pathname === '/content_api/v1/article/publish') observeJuejinDispatch?.()
     callback({})
   })
-  const publicationSites = { zhihu, weibo, juejin, jianshu, douban, bilibili, segmentfault }
-  const publicationSessions = { zhihu: zhihuSession, weibo: weiboSession, juejin: juejinSession, jianshu: jianshuSession, douban: doubanSession, bilibili: bilibiliSession, segmentfault: segmentfaultSession }
-  const publicationViews = { zhihu: zhihuView, weibo: weiboView, juejin: juejinView, jianshu: jianshuView, douban: doubanView, bilibili: bilibiliEditorView, segmentfault: segmentfaultView }
+  const publicationSites = { zhihu, weibo, juejin, jianshu, douban, bilibili, segmentfault, sspai }
+  const publicationSessions = { zhihu: zhihuSession, weibo: weiboSession, juejin: juejinSession, jianshu: jianshuSession, douban: doubanSession, bilibili: bilibiliSession, segmentfault: segmentfaultSession, sspai: sspaiSession }
+  const publicationViews = { zhihu: zhihuView, weibo: weiboView, juejin: juejinView, jianshu: jianshuView, douban: doubanView, bilibili: bilibiliEditorView, segmentfault: segmentfaultView, sspai: sspaiEditorView }
   let activeView: WebContentsView | undefined
   let activeDraft: { taskId: string; runId: string } | undefined
+  let sspaiManual: { taskId: string; runId: string; draftId: string; requestId?: number } | undefined
+  const sspaiSubmissionFilter = { urls: [sspaiUpdateUrl] }
+  sspaiSession.webRequest.onBeforeRequest({ urls: [`${sspaiWeChatCallback}*`, sspaiUpdateUrl] }, (details, callback) => {
+    const address = new URL(details.url)
+    if (`${address.origin}${address.pathname}` === sspaiWeChatCallback) {
+      // The official desktop QR flow still advertises an HTTP callback.
+      address.protocol = 'https:'
+      return callback({ redirectURL: address.href })
+    }
+    if (details.webContentsId !== sspaiEditorView.webContents.id || details.method !== 'POST') return callback({})
+    const body = Buffer.concat((details.uploadData ?? []).flatMap((part) => part.bytes ? [part.bytes] : [])).toString()
+    const id = sspaiManualSubmission(body)
+    if (!id) return callback({})
+    const handoff = sspaiManual
+    if (!handoff || id !== handoff.draftId || handoff.runId !== activeDraft?.runId) return callback({ cancel: true })
+    void serial(async () => {
+      const run = tasks.get(handoff.taskId).runs.find((item) => item.id === handoff.runId)
+      if (run?.state !== 'saved') return false
+      await writeRun(handoff.taskId, { ...run, state: 'publishing', finishedAt: undefined, error: undefined })
+      handoff.requestId = details.id
+      return true
+    }).then((allowed) => callback({ cancel: !allowed }), () => callback({ cancel: true }))
+  })
+  sspaiSession.webRequest.onCompleted(sspaiSubmissionFilter, ({ id, statusCode }) => {
+    const handoff = sspaiManual
+    if (handoff?.requestId === id) void serial(() => finishSspaiManual(handoff, [400, 401, 403, 422].includes(statusCode))).catch(() => {})
+  })
+  sspaiSession.webRequest.onErrorOccurred(sspaiSubmissionFilter, ({ id }) => {
+    const handoff = sspaiManual
+    if (handoff?.requestId === id) void serial(() => finishSspaiManual(handoff)).catch(() => {})
+  })
   let segmentfaultManual: { runId: string; watch: Awaited<ReturnType<typeof watchSegmentfaultEditor>>;
     requestId?: number; rejected?: boolean } | undefined
   const segmentfaultPublishFilter = { urls: [segmentfaultPublishEndpoint] }
@@ -622,6 +662,17 @@ async function createWindow(): Promise<void> {
 
   async function refreshPublication(taskId: string, run: SyncRun & { draftId: string }, manual: boolean) {
     assertPlatformEnabled(run.platform)
+    if (run.platform === 'sspai') {
+      const checked = await sspai.publication(run.owner, run.draftId, run.sspaiOwnerSlug).catch(() => 'unknown')
+      if (checked === 'published') {
+        return recordPublished(taskId, { ...run, sspaiAudit: undefined }, sspaiArticleUrl(run.draftId))
+      }
+      const audit = checked === 'reviewing' || checked === 'rejected' ? checked : run.sspaiAudit
+      const notice = audit === 'reviewing' ? '少数派已收稿，正在审核。' : audit === 'rejected' ?
+        '少数派文章审核未通过，请在文章管理中查看。' : '少数派发布结果待核对，请在文章管理中查看。'
+      if (audit !== run.sspaiAudit || notice !== run.error) await writeRun(taskId, { ...run, sspaiAudit: audit, error: notice })
+      return { checkNotice: notice, reviewing: audit === 'reviewing' }
+    }
     if (run.platform === 'segmentfault') {
       if (!run.articleId) {
         if (manual && segmentfaultManual?.runId !== run.id && isLegacySegmentfaultDraftHandoff(run)) {
@@ -742,6 +793,7 @@ async function createWindow(): Promise<void> {
     if (run.platform === 'douban') url = doubanArticleUrl(run.publishedUrl)
     if (run.platform === 'bilibili') url = bilibiliArticleUrl(run.publishedUrl)
     if (run.platform === 'segmentfault' && run.articleId) url = segmentfaultArticleUrl(run.articleId)
+    if (run.platform === 'sspai') url = sspaiArticleUrl(run.draftId)
     if (run.platform === 'jianshu') url = jianshuArticleUrl(run.publishedUrl ?? '')
     if (run.platform === 'weibo') url = weiboArticleUrl(run.publishedUrl ?? '') || (await checkWeiboHistory(run))?.url
     if (run.platform === 'zhihu') url = articleUrl(run.draftId)
@@ -755,7 +807,9 @@ async function createWindow(): Promise<void> {
     const bilibiliStatus = run.platform === 'bilibili' ? (run.articleId ? await bilibili.publicArticle(run.owner, run.articleId) :
       await bilibili.publicPost(run.owner, new URL(url).pathname.split('/').pop()!)) : undefined
     const segmentfaultStatus = run.platform === 'segmentfault' && run.articleId ? await segmentfault.publication(run.owner, run.articleId) : undefined
+    const sspaiStatus = run.platform === 'sspai' ? await sspai.publicStatus(run.draftId, run.sspaiOwnerSlug) : undefined
     const missing = run.platform === 'segmentfault' ? segmentfaultStatus === 'missing' : run.platform === 'bilibili' ? bilibiliStatus === 'missing' :
+      run.platform === 'sspai' ? sspaiStatus === 'missing' && await sspai.articleRemoved(run.owner, run.draftId) :
       run.platform === 'juejin' ? await juejin.articleMissing(juejinArticleId(url)!) :
       await publicationUrlStatus((address, init) => siteSession.fetch(address, init), url) === 'missing'
     if (!missing) {
@@ -765,6 +819,7 @@ async function createWindow(): Promise<void> {
           ? await juejin.publicArticle(juejinArticleId(url)!, run.draftId).catch(() => false)
           : run.platform === 'bilibili' ? bilibiliStatus === 'published'
           : run.platform === 'segmentfault' ? segmentfaultStatus === 'published'
+          : run.platform === 'sspai' ? sspaiStatus === 'published'
           : run.platform === 'douban' ? await douban.publicArticle(url, run.owner)
           : run.platform === 'jianshu'
             ? (await jianshu.publication(run.owner, jianshuDraft(run)).catch(() => undefined))?.url === url
@@ -943,6 +998,34 @@ async function createWindow(): Promise<void> {
 
   async function publishSaved(taskId: string, run: SyncRun & { draftId: string }, defaults?: JuejinDefaults) {
     assertCanPublish(tasks.get(taskId), run.platform)
+    if (run.platform === 'sspai') {
+      let dispatched = false
+      const result = await sspai.submit(run.owner, run.draftId, run.articleTitle ?? '', run.sspaiFingerprint, sspaiEvidence, async () => {
+        await writeRun(taskId, { ...run, state: 'publishing', finishedAt: undefined, error: undefined })
+        dispatched = true
+        progress(taskId, '正在提交少数派社区作品…')
+        show()
+      }).catch((error) => {
+        if (!dispatched) throw error
+        return undefined
+      })
+      const finishedAt = new Date().toISOString()
+      if (result && 'saved' in result) {
+        await writeRun(taskId, { ...run, state: 'saved', finishedAt, error: result.saved })
+        return { saved: true, publishNotice: result.saved }
+      }
+      if (result && 'missing' in result) {
+        const notice = '原少数派草稿已失效。点击「重试发布」可重新同步。'
+        await writeRun(taskId, { ...run, state: 'failed', draftMissing: true, finishedAt, error: notice }, run.draftId)
+        return { publishNotice: notice }
+      }
+      const submitted = { ...run, state: 'publish-uncertain' as const, finishedAt,
+        sspaiAudit: result?.reviewing ? 'reviewing' as const : undefined, error: '少数派发布结果待核对。' }
+      await writeRun(taskId, submitted)
+      const checked = await refreshPublication(taskId, submitted, false)
+      if ('published' in checked) return checked
+      return { publishNotice: checked.checkNotice, reviewing: checked.reviewing }
+    }
     if (run.platform === 'douban') return publishSavedDouban(taskId, run)
     if (run.platform === 'bilibili') return publishSavedBilibili(taskId, run)
     if (run.platform === 'segmentfault') {
@@ -1047,6 +1130,17 @@ async function createWindow(): Promise<void> {
     }
   }
 
+  function sspaiEvidence(body: string): Promise<string> {
+    return window.webContents.executeJavaScript(`(${sspaiBodyEvidence.toString()})(${JSON.stringify(body)})`)
+  }
+
+  async function finishSspaiManual(handoff: NonNullable<typeof sspaiManual>, rejected = false) {
+    const run = tasks.get(handoff.taskId).runs.find((item) => item.id === handoff.runId)
+    if (run?.state !== 'publishing') return
+    await writeRun(handoff.taskId, { ...run, state: rejected ? 'saved' : 'publish-uncertain', finishedAt: new Date().toISOString(),
+      error: rejected ? '少数派未接受提交，草稿已保留。' : '少数派发布结果待核对。' })
+  }
+
   async function publishArticle(task: Task, platform: Platform) {
     const article = task.article
     if (!article || task.importState !== 'ready') throw new Error('请先完成公众号文章导入。')
@@ -1092,7 +1186,13 @@ async function createWindow(): Promise<void> {
         await writeRun(task.id, run, missingId)
         if (missingId) progress(task.id, `原草稿已失效，正在新建${name}草稿…`)
       }
-      if (platform === 'segmentfault') {
+      if (platform === 'sspai') {
+        progress(task.id, '正在同步少数派草稿…')
+        const draft = await sspai.saveDraft(account.id, article, existing, saveProgress, readImage, uploading, sspaiEvidence)
+        draftId = draft.id
+        run = { ...run, sspaiFingerprint: draft.fingerprint,
+          sspaiOwnerSlug: 'slug' in account && typeof account.slug === 'string' ? account.slug : undefined }
+      } else if (platform === 'segmentfault') {
         const draft = await segmentfault.saveDraft(account.id, article, existing, saveProgress, readImage, uploading,
           async (html, images) => (await window.webContents.executeJavaScript(
             `(${juejinMarkdown.toString()})(${JSON.stringify(html)}, ${JSON.stringify(images)})`)).markdown)
@@ -1280,7 +1380,19 @@ async function createWindow(): Promise<void> {
         if ((error as NodeJS.ErrnoException).code !== 'ERR_ABORTED') throw error
       }
     },
+    'relay:open-sspai': async () => {
+      show(sspaiView, '少数派账号')
+      try {
+        await sspaiView.webContents.loadURL(sspaiAccountUrl)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ERR_ABORTED') throw error
+      }
+    },
     'relay:account': async ({ platform }: { platform?: Platform } = {}) => {
+      if (platform === 'sspai') {
+        const account = await sspai.account()
+        return { name: account?.name ?? null }
+      }
       if (platform === 'segmentfault') {
         const account = await segmentfault.account()
         return { name: account?.name ?? null }
@@ -1368,6 +1480,14 @@ async function createWindow(): Promise<void> {
     }),
     'relay:hide-browser': async (action?: Action) => {
       const draft = action?.returnFromDraft ? activeDraft : undefined
+      const sspaiHandoff = activeView === sspaiEditorView ? sspaiManual : undefined
+      if (sspaiHandoff) {
+        await serial(async () => {
+          await bilibiliEditorTimeout(sspaiEditorView.webContents.loadURL('about:blank'), 2_000).catch(() => {})
+          await finishSspaiManual(sspaiHandoff)
+          sspaiManual = undefined
+        })
+      }
       const segmentfaultHandoff = draft && segmentfaultManual?.runId === draft.runId ? segmentfaultManual : undefined
       if (draft && segmentfaultHandoff) {
         const { watch } = segmentfaultHandoff
@@ -1418,6 +1538,13 @@ async function createWindow(): Promise<void> {
       const account = await publicationSites[run.platform].account()
       if (!account || run.owner !== account.id) {
         throw new Error(`请先登录保存这份草稿的${name}账号。`)
+      }
+      if (run.platform === 'sspai') {
+        if (!await sspai.draft(run.owner, run.draftId)) throw new Error('该少数派稿件已离开草稿状态，请到文章管理中核对。')
+        await bilibiliEditorTimeout(sspaiEditorView.webContents.loadURL(sspaiDraftUrl(run.draftId)), 15_000)
+        sspaiManual = { taskId: task.id, runId: run.id, draftId: run.draftId }
+        show(sspaiEditorView, '少数派草稿编辑器', { taskId: task.id, runId: run.id })
+        return
       }
       if (run.platform === 'segmentfault') {
         const draft = await segmentfault.draft(run.owner, run.draftId)
@@ -1561,6 +1688,7 @@ async function createWindow(): Promise<void> {
         run.platform === 'jianshu' ? jianshuArticleUrl(run.publishedUrl ?? '') :
         run.platform === 'bilibili' ? bilibiliArticleUrl(run.publishedUrl) :
         run.platform === 'segmentfault' ? (run.articleId ? segmentfaultArticleUrl(run.articleId) : undefined) :
+        run.platform === 'sspai' ? sspaiArticleUrl(run.draftId) :
         run.platform === 'douban' ? doubanArticleUrl(run.publishedUrl) : articleUrl(run.draftId)
       if (!url) throw new Error('这次同步没有可查看的文章链接。')
       try {
@@ -1568,7 +1696,14 @@ async function createWindow(): Promise<void> {
       } catch {
         throw new Error('无法打开系统浏览器。你可以复制同步记录中的文章链接后访问。')
       }
-      return { articleOpened: true, needsConfirmation: run.state === 'publish-uncertain' && run.platform !== 'segmentfault' }
+      return { articleOpened: true, needsConfirmation: run.state === 'publish-uncertain' &&
+        run.platform !== 'segmentfault' && run.platform !== 'sspai' }
+    }),
+    'relay:open-sspai-result': (action?: Action) => serial(async () => {
+      const run = articleRun(selectedTask(action), action?.runId)
+      if (run.platform !== 'sspai') throw new Error('这次发布没有可查看的少数派页面。')
+      await sspaiView.webContents.loadURL(sspaiManagementUrl)
+      show(sspaiView, '少数派文章管理')
     }),
     'relay:open-douban-result': (action?: Action) => serial(async () => {
       const run = articleRun(selectedTask(action), action?.runId)
@@ -1605,6 +1740,9 @@ async function createWindow(): Promise<void> {
     'relay:mark-published': (action?: Action) => serial(async () => {
       const task = selectedTask(action)
       const run = articleRun(task, action?.runId)
+      if (run.platform === 'sspai') {
+        return run.state === 'published' ? { publishedUrl: run.publishedUrl } : refreshPublication(task.id, run, true)
+      }
       if (run.platform === 'segmentfault') {
         if (run.state === 'published') return { publishedUrl: run.publishedUrl }
         if (run.articleId) return refreshPublication(task.id, run, true)
@@ -1707,10 +1845,13 @@ async function createWindow(): Promise<void> {
     segmentfaultTagView?.webContents.close()
     segmentfaultSession.webRequest.onBeforeRequest(null)
     segmentfaultSession.webRequest.onCompleted(null)
+    sspaiSession.webRequest.onBeforeRequest(null)
+    sspaiSession.webRequest.onCompleted(null)
+    sspaiSession.webRequest.onErrorOccurred(null)
     juejinSession.webRequest.onBeforeRequest(null)
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel)
     zhihuDraftCheckView?.webContents.close()
-    for (const view of [sourceView, zhihuView, weiboView, juejinView, jianshuView, doubanView, doubanEditorView,
+    for (const view of [sourceView, zhihuView, sspaiView, sspaiEditorView, weiboView, juejinView, jianshuView, doubanView, doubanEditorView,
       bilibiliView, bilibiliEditorView, bilibiliManagementView, segmentfaultView, segmentfaultEditorView]) {
       view.webContents.close()
     }

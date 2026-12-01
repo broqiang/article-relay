@@ -17,6 +17,7 @@ import { Bilibili, bilibiliEditorScript, bilibiliHome, bilibiliPublishEndpoint, 
 import { checkDoubanAccount, Douban, doubanAccountUrl, doubanArticleUrl, doubanDraftFingerprint, doubanDraftUrl } from '../dist/douban.js'
 import { checkJianshuAccount, Jianshu, jianshuArticleUrl, jianshuDraftUrl, jianshuHome } from '../dist/jianshu.js'
 import { checkSegmentfaultAccount, Segmentfault, segmentfaultDraftFingerprint } from '../dist/segmentfault.js'
+import { Sspai, sspaiManualSubmission } from '../dist/sspai.js'
 import { blockingPublication, canCheckJuejinAudit, canOpenDraft, clearPublishedRun, finishSegmentfaultManual,
   isLegacySegmentfaultDraftHandoff, publishMissingPlatforms, restoreSegmentfaultDraft, TaskStore, taskSummary } from '../dist/tasks.js'
 import { Juejin, juejinArticleId, juejinDraftUrl, parseJuejinDefaults } from '../dist/juejin.js'
@@ -25,6 +26,137 @@ import { publishJuejinDraft } from '../dist/juejin-publish.js'
 import { monitorJuejinPublishResponse } from '../dist/juejin-publish-response.js'
 import { monitorJuejinAudits } from '../dist/juejin-audit.js'
 
+
+test('checks the current SSPAI account and distinguishes sign-out from an unavailable response', async () => {
+  const anonymousRequest = async () => assert.fail('unexpected anonymous request')
+  const check = (response) => new Sspai(async (url, init) => {
+    assert.equal(url, 'https://sspai.com/api/v1/user/info/get')
+    assert.equal(init.headers.Authorization, 'Bearer test-token')
+    assert.equal(init.redirect, 'error')
+    return response
+  }, anonymousRequest, async () => 'test-token').account()
+
+  assert.equal(await new Sspai(anonymousRequest, anonymousRequest, async () => undefined).account(), null)
+  assert.deepEqual(await check(Response.json({ error: 0, data: { id: 123, nickname: '测试账号' } })),
+    { id: '123', name: '测试账号', slug: undefined, verified: false, newAuthor: false })
+  assert.equal(await check(Response.json({ error: 3004, data: null })), null)
+  assert.equal(await check(new Response(null, { status: 401 })), null)
+  await assert.rejects(check(new Response(null, { status: 503 })), /HTTP 503/)
+  await assert.rejects(check(Response.json({ error: 0, data: { nickname: '测试账号' } })), /未返回有效/)
+})
+
+test('saves and verifies an SSPAI draft before submission and reuses its ID after save failure', async () => {
+  const root = '/matrix/editor/article/'
+  const ids = []
+  const actions = []
+  let draft
+  let accountId = 123
+  let imageNumber = 0
+  let failImage = false
+  let corruptRead = true
+  let submit = 'accepted'
+  const json = (data) => Response.json({ error: 0, data })
+  const sspai = new Sspai(async (url, init) => {
+    const { pathname, searchParams } = new URL(url)
+    const path = pathname.slice('/api/v1'.length)
+    assert.equal(init.headers.Authorization, 'Bearer test-token')
+    if (path === '/user/info/get') return json({ id: accountId, nickname: '作者', slug: 'author', id_card_auth: true, apply_audit_permissions: false })
+    if (path.endsWith('/upload/token/get')) {
+      assert.match(searchParams.get('cname'), /\.png$/)
+      return json({ key: `test/image-${++imageNumber}.png`, token: 'image-token' })
+    }
+    if (path === `${root}single/info/get`) {
+      assert.equal(searchParams.get('id'), '456')
+      return json(corruptRead ? { ...draft, body_last: '<p>缺少图片</p>' } : draft)
+    }
+    const body = JSON.parse(init.body)
+    if (path === `${root}add`) {
+      actions.push('create')
+      assert.equal(body.type, 4)
+      draft = { ...body, id: 456, token: 'draft-token' }
+      return json(draft)
+    }
+    assert.equal(path, `${root}update`)
+    assert.equal(body.id, 456)
+    assert.equal(body.token, 'draft-token')
+    if (body.type === 4) {
+      actions.push('update')
+      draft = body
+      return json(draft)
+    }
+    assert.equal(body.type, 5)
+    assert.equal(body.body, draft.body_last)
+    actions.push('submit')
+    if (submit === 'interrupted') throw new Error('connection lost')
+    if (submit === 'rejected') return Response.json({ error: 1001, msg: '请补充内容' })
+    return json(null)
+  }, async (url, init) => {
+    assert.equal(url, 'https://upload.qiniup.com/')
+    assert.equal(init.headers, undefined)
+    assert.equal(init.body.get('token'), 'image-token')
+    assert.equal(init.body.get('file').type, 'image/png')
+    return failImage ? new Response(null, { status: 503 }) : Response.json({ key: init.body.get('key') })
+  }, async () => 'test-token')
+  const article = { title: '标题', html: '<p>第一段</p><img data-relay-image="0"><p>第二段</p><img data-relay-image="1">', images: ['one', 'two'] }
+  const evidence = async (html) => html
+  const save = (existing) => sspai.saveDraft('123', article, existing, async (id) => { ids.push(id) },
+    async (url) => new Blob([url], { type: 'image/png' }), () => {}, evidence)
+  failImage = true
+  await assert.rejects(save(), /没有确认图片/)
+  assert.deepEqual(actions, [])
+  failImage = false
+  await assert.rejects(save(), /草稿回读/)
+  assert.deepEqual(ids, ['456'])
+  corruptRead = false
+  const saved = await save('456')
+  assert.deepEqual(ids, ['456', '456'])
+  assert.deepEqual(actions, ['create', 'update'])
+  assert.match(draft.body_last, /第一段.*image-4\.png.*第二段.*image-5\.png/s)
+
+  const publish = () => sspai.submit('123', '456', article.title, saved.fingerprint, evidence, async () => { actions.push('record-publishing') })
+  accountId = 999
+  await assert.rejects(publish(), /登录保存这份草稿/)
+  accountId = 123
+  corruptRead = true
+  assert.match((await publish()).saved, /线上草稿内容已变化/)
+  assert.deepEqual(actions, ['create', 'update'])
+  corruptRead = false
+  submit = 'interrupted'
+  await assert.rejects(publish(), /connection lost/)
+  assert.deepEqual(actions.slice(-2), ['record-publishing', 'submit'])
+  submit = 'rejected'
+  assert.match((await publish()).saved, /请补充内容/)
+  submit = 'accepted'
+  assert.deepEqual(await publish(), { reviewing: true })
+})
+
+test('matches SSPAI review and public results by exact article and author', async () => {
+  let audit = [{ id: 999, status: 2 }]
+  let publicArticle
+  const sspai = new Sspai(async (url) => {
+    if (url.endsWith('/user/info/get')) return Response.json({ error: 0, data: { id: 123, nickname: '作者', slug: 'author' } })
+    if (url.includes('/user/signed/article/')) return Response.json({ error: 0, data: audit })
+    return Response.json({ error: 0, data: { id: 456, type: 4, title_last: '标题', body_last: '正文', token: 'draft', delete_status: false } })
+  }, async (url, init) => {
+    assert.equal(url, 'https://sspai.com/api/v1/article/info/get?id=456&view=second&support_webp=true')
+    assert.equal(init.headers.Authorization, undefined)
+    return Response.json(publicArticle ? { error: 0, data: publicArticle } : { error: 1003, data: null })
+  }, async () => 'test-token')
+
+  assert.equal(await sspai.publication('123', '456', 'author'), 'unknown')
+  audit = [{ id: 456, status: 2 }]
+  assert.equal(await sspai.publication('123', '456', 'author'), 'reviewing')
+  audit = [{ id: 456, status: 1 }]
+  assert.equal(await sspai.publication('123', '456', 'author'), 'rejected')
+  publicArticle = { id: 456, body: '<p>正文</p>', released_time: 123, is_preview: false, author: { slug: 'someone-else' } }
+  assert.equal(await sspai.publication('123', '456', 'author'), 'rejected')
+  publicArticle.author.slug = 'author'
+  assert.equal(await sspai.publication('123', '456', 'author'), 'published')
+  publicArticle.is_preview = true
+  assert.equal(await sspai.publication('123', '456', 'author'), 'rejected')
+  assert.equal(sspaiManualSubmission('{"id":456,"type":4,"delete_status":false}'), undefined)
+  assert.equal(sspaiManualSubmission('{"id":456,"type":5,"delete_status":false}'), '456')
+})
 
 test('initializes the bridge without CommonJS exports in a sandboxed preload', async () => {
   const preload = readFileSync(new URL('../dist/preload.js', import.meta.url), 'utf8')
@@ -62,6 +194,11 @@ test('initializes the bridge without CommonJS exports in a sandboxed preload', a
   assert.equal(await bridge.openDouban(), 'relay:open-douban')
   assert.equal(await bridge.openBilibili(), 'relay:open-bilibili')
   assert.equal(await bridge.openSegmentfault(), 'relay:open-segmentfault')
+  assert.equal(await bridge.openSspai(), 'relay:open-sspai')
+  assert.equal(JSON.stringify(await bridge.openSspaiArticle('task', 'run')),
+    '{"channel":"relay:show-article","args":{"taskId":"task","runId":"run","openOnly":true}}')
+  assert.equal(JSON.stringify(await bridge.openSspaiResult('task', 'run')),
+    '{"channel":"relay:open-sspai-result","args":{"taskId":"task","runId":"run"}}')
   assert.equal(await bridge.getSegmentfaultDefaults(), 'relay:segmentfault-defaults')
   assert.equal(JSON.stringify(await bridge.searchSegmentfaultTags('owner', 'electron')),
     '{"channel":"relay:segmentfault-tags","args":{"owner":"owner","query":"electron"}}')
@@ -77,6 +214,8 @@ test('initializes the bridge without CommonJS exports in a sandboxed preload', a
     '{"channel":"relay:account","args":{"platform":"bilibili"}}')
   assert.equal(JSON.stringify(await bridge.checkAccount('segmentfault')),
     '{"channel":"relay:account","args":{"platform":"segmentfault"}}')
+  assert.equal(JSON.stringify(await bridge.checkAccount('sspai')),
+    '{"channel":"relay:account","args":{"platform":"sspai"}}')
   assert.equal(JSON.stringify(await bridge.deleteTask('task')), '{"channel":"relay:delete-task","args":{"taskId":"task"}}')
   assert.equal(JSON.stringify(await bridge.deletePublication('task', 'run')), '{"channel":"relay:delete-publication","args":{"taskId":"task","runId":"run"}}')
   assert.equal(JSON.stringify(await bridge.publishAll('task')), '{"channel":"relay:publish-all","args":{"taskId":"task"}}')
@@ -591,8 +730,8 @@ test('publishes only eligible platforms, keeps going after failures, and include
   const states = (outcomes) => outcomes.map(({ state }) => state)
 
   assert.equal(blockingPublication(task.runs, 'weibo'), published)
-  assert.deepEqual(states(await batch(() => ({ loginRequired: true }))), ['login-required', 'already-published', 'login-required', 'login-required', 'login-required', 'login-required', 'login-required'])
-  assert.deepEqual(attempts, ['zhihu', 'juejin', 'jianshu', 'douban', 'bilibili', 'segmentfault'])
+  assert.deepEqual(states(await batch(() => ({ loginRequired: true }))), ['login-required', 'already-published', 'login-required', 'login-required', 'login-required', 'login-required', 'login-required', 'login-required'])
+  assert.deepEqual(attempts, ['zhihu', 'juejin', 'jianshu', 'douban', 'bilibili', 'segmentfault', 'sspai'])
 
   task.runs = clearPublishedRun(task.runs, published)
   assert.deepEqual(task.runs, [zhihuFailure])
@@ -602,9 +741,9 @@ test('publishes only eligible platforms, keeps going after failures, and include
     if (platform === 'juejin') return { saved: true, publishNotice: '请补齐分类和标签。' }
     return { published: true }
   })
-  assert.deepEqual(states(retried), ['failed', 'published', 'saved', 'published', 'published', 'published', 'published'])
+  assert.deepEqual(states(retried), ['failed', 'published', 'saved', 'published', 'published', 'published', 'published', 'published'])
   assert.equal(retried[0].detail, '连接失败')
-  assert.deepEqual(attempts, ['zhihu', 'weibo', 'juejin', 'jianshu', 'douban', 'bilibili', 'segmentfault'])
+  assert.deepEqual(attempts, ['zhihu', 'weibo', 'juejin', 'jianshu', 'douban', 'bilibili', 'segmentfault', 'sspai'])
 
   task.runs = [{ ...zhihuFailure, state: 'publish-uncertain' }, published]
   attempts.length = 0
@@ -613,8 +752,9 @@ test('publishes only eligible platforms, keeps going after failures, and include
   task.runs.push({ platform: 'douban', state: 'publish-uncertain' })
   task.runs.push({ platform: 'bilibili', state: 'publish-uncertain', bilibiliAudit: 'reviewing' })
   task.runs.push({ platform: 'segmentfault', state: 'publish-uncertain', segmentfaultAudit: 'reviewing' })
+  task.runs.push({ platform: 'sspai', state: 'publish-uncertain', sspaiAudit: 'reviewing' })
   assert.deepEqual(states(await batch(() => assert.fail('unexpected publication'))),
-    ['needs-check', 'already-published', 'needs-check', 'needs-check', 'needs-check', 'reviewing', 'reviewing'])
+    ['needs-check', 'already-published', 'needs-check', 'needs-check', 'needs-check', 'reviewing', 'reviewing', 'reviewing'])
   assert.deepEqual(attempts, [])
 })
 

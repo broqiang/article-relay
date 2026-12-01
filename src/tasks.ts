@@ -12,7 +12,7 @@ import { wechatArticleUrl, type Article } from './wechat.js'
 
 export type ImportState = 'pending' | 'reading' | 'paused' | 'downloading' | 'ready' | 'failed'
 
-export const platformNames = { zhihu: '知乎', weibo: '微博', juejin: '掘金', jianshu: '简书', douban: '豆瓣', bilibili: '哔哩哔哩', segmentfault: '思否' } as const
+export const platformNames = { zhihu: '知乎', weibo: '微博', juejin: '掘金', jianshu: '简书', douban: '豆瓣', bilibili: '哔哩哔哩', segmentfault: '思否', sspai: '少数派' } as const
 export type Platform = keyof typeof platformNames
 const allPlatforms = Object.keys(platformNames) as Platform[]
 const defaultPlatforms: readonly Platform[] = ['zhihu', 'weibo', 'juejin', 'douban']
@@ -43,6 +43,9 @@ export interface SyncRun {
   bilibiliAudit?: 'reviewing' | 'rejected'
   segmentfaultFingerprint?: string
   segmentfaultAudit?: 'reviewing' | 'rejected'
+  sspaiFingerprint?: string
+  sspaiOwnerSlug?: string
+  sspaiAudit?: 'reviewing' | 'rejected'
   articleId?: string
   articleTitle?: string
   publishedUrl?: string
@@ -148,7 +151,7 @@ export async function publishMissingPlatforms(
     const prior = blockingPublication(current.runs, platform)
     if (prior) {
       outcomes.push({ platform, state: prior.state === 'published' ? 'already-published' :
-        (prior.juejinAudit ?? prior.doubanAudit ?? prior.bilibiliAudit ?? prior.segmentfaultAudit) === 'reviewing' ? 'reviewing' : 'needs-check' })
+        (prior.juejinAudit ?? prior.doubanAudit ?? prior.bilibiliAudit ?? prior.segmentfaultAudit ?? prior.sspaiAudit) === 'reviewing' ? 'reviewing' : 'needs-check' })
       continue
     }
     try {

@@ -8,12 +8,13 @@ const platforms = {
   douban: { name: '豆瓣', icon: 'douban.ico', open: () => relay.openDouban() },
   bilibili: { name: '哔哩哔哩', icon: 'bilibili.ico', open: () => relay.openBilibili() },
   segmentfault: { name: '思否', open: () => relay.openSegmentfault() },
+  sspai: { name: '少数派', open: () => relay.openSspai() },
 }
 const platformEntries = Object.entries(platforms)
 const accountEntries = platformEntries
 let enabledPlatforms = []
 const enabledEntries = () => platformEntries.filter(([id]) => enabledPlatforms.includes(id))
-const hasAccount = (id) => id === 'douban' || id === 'bilibili' || id === 'segmentfault' || enabledPlatforms.includes(id)
+const hasAccount = (id) => id === 'douban' || id === 'bilibili' || id === 'segmentfault' || id === 'sspai' || enabledPlatforms.includes(id)
 const availableAccounts = () => accountEntries.filter(([id]) => hasAccount(id))
 const importLabels = {
   pending: '待导入', reading: '读取中', paused: '待继续', downloading: '下载图片中', ready: '已导入', failed: '导入失败',
@@ -122,7 +123,7 @@ function platformRun(runs) {
 }
 
 function runAudit(run) {
-  return run?.juejinAudit ?? run?.doubanAudit ?? run?.bilibiliAudit ?? run?.segmentfaultAudit
+  return run?.juejinAudit ?? run?.doubanAudit ?? run?.bilibiliAudit ?? run?.segmentfaultAudit ?? run?.sspaiAudit
 }
 
 function runLabel(run) {
@@ -225,7 +226,7 @@ function renderAccounts() {
     if (account.name) identity.append(element('small', account.name, 'muted'))
     const actions = element('div', '', 'platform-actions')
     actions.append(
-      button('login', account.state === 'signedOut' ? '登录' : `打开${platform.name}`, 'secondary', () => void runAction(() => openAccount(id))),
+      button('login', account.state === 'signedOut' ? '登录' : `打开${platform.name}`, 'secondary', () => void runAction(() => openAccount(platform))),
       button('search', '检查登录', 'quiet', () => void runAction(async () => {
         message(`正在检查${platform.name}登录状态…`)
         const signedIn = await checkAccount(id)
@@ -261,6 +262,10 @@ function publicationActions(task, id, run, canClearLocalHistory = false, current
   const primary = current ? platformAction(task, id, run) : run?.draftId && ['published', 'publish-uncertain'].includes(run.state) ?
     articleButton(task, run) : undefined
   if (primary) actions.append(primary)
+  if (id === 'sspai' && run?.state === 'publish-uncertain') {
+    actions.append(button('document', '打开少数派文章管理', 'secondary',
+      () => void runAction(() => relay.openSspaiResult(task.id, run.id))))
+  }
   if (run?.state === 'publish-uncertain' && run.platform === 'zhihu' && run.draftId) {
     actions.append(button('check', '标记已发布', 'quiet', () => void runAction(async () => {
       if (window.confirm('确认已在知乎看到这篇文章公开发布？')) {
@@ -345,13 +350,17 @@ function publicationLinks(task, id, run) {
   const zhihuUrl = zhihuPublicationUrl(run)
   const segmentfaultUrl = id === 'segmentfault' && pending && /^[1-9]\d*$/.test(run.articleId ?? '') ?
     `https://segmentfault.com/a/${run.articleId}` : ''
-  const url = publishedArticleUrl(run) || segmentfaultUrl
+  const sspaiUrl = id === 'sspai' && pending && /^[1-9]\d*$/.test(run.draftId ?? '') ?
+    `https://sspai.com/post/${run.draftId}` : ''
+  const url = publishedArticleUrl(run) || segmentfaultUrl || sspaiUrl
   const open = async () => {
     if (segmentfaultUrl) {
       await showPublishResult(await relay.openSegmentfaultResult(task.id, run.id), id)
+    } else if (sspaiUrl) {
+      await showPublishResult(await relay.openSspaiArticle(task.id, run.id), id)
     } else if (id === 'zhihu') {
       await showPublishResult(await relay.openZhihuArticle(task.id, run.id), id)
-    } else if (id === 'jianshu' || id === 'douban' || id === 'bilibili' || id === 'segmentfault') {
+    } else if (id === 'jianshu' || id === 'douban' || id === 'bilibili' || id === 'segmentfault' || id === 'sspai') {
       await showPublishResult(await relay.showArticle(task.id, run.id), id)
     } else {
       await (id === 'weibo' ? relay.openWeiboResult(task.id, run.id) : relay.openJuejinResult(task.id, run.id))
@@ -394,7 +403,7 @@ function platformAction(task, id, run) {
   if (run && ['published', 'publish-uncertain'].includes(run.state) && run.draftId) return articleButton(task, run)
   if (run && ['running', 'publishing', 'publish-uncertain', 'published'].includes(run.state)) return
   if (accounts[id].state === 'signedOut') {
-    return button('login', '登录', 'secondary', () => void runAction(() => openAccount(id)))
+    return button('login', '登录', 'secondary', () => void runAction(() => openAccount(platforms[id])))
   }
   const retry = run?.state === 'failed' || run?.state === 'saved'
   const publish = button(retry ? 'restart' : 'publish', retry ? '重试发布' : '发布', 'secondary', () => void runAction(async () =>
@@ -556,10 +565,10 @@ async function checkAccount(id) {
   }
 }
 
-async function openAccount(id) {
+async function openAccount(platform) {
   screen = 'accounts'
   message('登录后点击「返回账号列表」检查登录状态。')
-  await platforms[id].open()
+  await platform.open()
 }
 
 function juejinSettingsMessage(text, error = false) {
