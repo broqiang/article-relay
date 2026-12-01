@@ -7,11 +7,12 @@ import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web'
 import type { DoubanAudit } from './douban.js'
 import { parseJuejinDefaults, type JuejinDefaults } from './juejin.js'
+import { parseSegmentfaultTags, type SegmentfaultTag } from './segmentfault.js'
 import { wechatArticleUrl, type Article } from './wechat.js'
 
 export type ImportState = 'pending' | 'reading' | 'paused' | 'downloading' | 'ready' | 'failed'
 
-export const platformNames = { zhihu: '知乎', weibo: '微博', juejin: '掘金', jianshu: '简书', douban: '豆瓣', bilibili: '哔哩哔哩' } as const
+export const platformNames = { zhihu: '知乎', weibo: '微博', juejin: '掘金', jianshu: '简书', douban: '豆瓣', bilibili: '哔哩哔哩', segmentfault: '思否' } as const
 export type Platform = keyof typeof platformNames
 const allPlatforms = Object.keys(platformNames) as Platform[]
 const defaultPlatforms: readonly Platform[] = ['zhihu', 'weibo', 'juejin', 'douban']
@@ -40,6 +41,8 @@ export interface SyncRun {
   bilibiliFingerprint?: string
   bilibiliPostId?: string
   bilibiliAudit?: 'reviewing' | 'rejected'
+  segmentfaultFingerprint?: string
+  segmentfaultAudit?: 'reviewing' | 'rejected'
   articleId?: string
   articleTitle?: string
   publishedUrl?: string
@@ -50,6 +53,27 @@ export interface SyncRun {
   error?: string
 }
 
+const segmentfaultSavedNotice = '思否草稿已保存，可打开草稿继续处理。'
+
+export function isLegacySegmentfaultDraftHandoff(run: SyncRun): boolean {
+  return run.platform === 'segmentfault' && run.state === 'publish-uncertain' && run.manualHandoff === true &&
+    !run.articleId && !run.segmentfaultAudit && Boolean(run.segmentfaultFingerprint) &&
+    run.error === '已打开思否草稿。提交后请返回工作区核对发布结果。'
+}
+
+export function restoreSegmentfaultDraft(run: SyncRun): SyncRun {
+  return { ...run, state: 'saved', manualHandoff: undefined, error: segmentfaultSavedNotice }
+}
+
+export function finishSegmentfaultManual(run: SyncRun, result?: { id: string; reviewing: boolean }, rejected = false): SyncRun {
+  if (run.platform !== 'segmentfault' || run.state !== 'publishing') return run
+  const finished = { ...run, finishedAt: new Date().toISOString() }
+  if (rejected) return restoreSegmentfaultDraft(finished)
+  return { ...finished, state: 'publish-uncertain', articleId: result?.id,
+    segmentfaultAudit: result?.reviewing ? 'reviewing' : undefined,
+    error: '思否发布结果待核对，请点击「刷新状态」。' }
+}
+
 export function canCheckJuejinAudit(run: SyncRun): run is SyncRun & { draftId: string } {
   return run.platform === 'juejin' && run.state === 'publish-uncertain' && Boolean(run.draftId) && !run.draftMissing &&
     !run.juejinAutoCheckStopped && run.juejinAudit !== 'rejected'
@@ -58,6 +82,7 @@ export function canCheckJuejinAudit(run: SyncRun): run is SyncRun & { draftId: s
 export function canOpenDraft(run: SyncRun, runs: SyncRun[]): run is SyncRun & { draftId: string } {
   if (!run.draftId || run.draftMissing || (run.platform === 'jianshu' && !run.jianshuNotebookId) ||
       (run.platform === 'douban' && run.doubanCandidateUrl)) return false
+  if (run.platform === 'segmentfault' && (run.articleId || run.state === 'publish-uncertain' || !run.segmentfaultFingerprint)) return false
   const related = runs.filter((item) => item.platform === run.platform && item.draftId === run.draftId)
   if (related.some((item) => item.state === 'published' || item.state === 'publishing' ||
       (item.platform === 'juejin' && (item.articleId || item.juejinAudit)) ||
@@ -123,7 +148,7 @@ export async function publishMissingPlatforms(
     const prior = blockingPublication(current.runs, platform)
     if (prior) {
       outcomes.push({ platform, state: prior.state === 'published' ? 'already-published' :
-        (prior.juejinAudit ?? prior.doubanAudit ?? prior.bilibiliAudit) === 'reviewing' ? 'reviewing' : 'needs-check' })
+        (prior.juejinAudit ?? prior.doubanAudit ?? prior.bilibiliAudit ?? prior.segmentfaultAudit) === 'reviewing' ? 'reviewing' : 'needs-check' })
       continue
     }
     try {
@@ -293,6 +318,24 @@ export class TaskStore {
   async saveJuejinDefaults(owner: string, defaults: JuejinDefaults): Promise<void> {
     const records = await this.readJuejinDefaults()
     await atomicWrite(join(this.root, 'juejin-defaults.json'), JSON.stringify({ ...records, [owner]: defaults }))
+  }
+
+  private async readSegmentfaultDefaults(): Promise<Record<string, unknown>> {
+    const content = await readOptional(join(this.root, 'segmentfault-defaults.json'))
+    if (content === undefined) return {}
+    const records: unknown = JSON.parse(content)
+    if (!records || typeof records !== 'object' || Array.isArray(records)) throw new Error('无法读取思否默认标签。')
+    return records as Record<string, unknown>
+  }
+
+  async segmentfaultDefaults(owner: string): Promise<SegmentfaultTag[]> {
+    const records = await this.readSegmentfaultDefaults()
+    return Object.hasOwn(records, owner) ? parseSegmentfaultTags(records[owner]) ?? [] : []
+  }
+
+  async saveSegmentfaultDefaults(owner: string, tags: SegmentfaultTag[]): Promise<void> {
+    const records = await this.readSegmentfaultDefaults()
+    await atomicWrite(join(this.root, 'segmentfault-defaults.json'), JSON.stringify({ ...records, [owner]: tags }))
   }
 
   get(id: string): Task {

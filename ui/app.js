@@ -7,12 +7,13 @@ const platforms = {
   jianshu: { name: '简书', icon: 'jianshu.ico', open: () => relay.openJianshu() },
   douban: { name: '豆瓣', icon: 'douban.ico', open: () => relay.openDouban() },
   bilibili: { name: '哔哩哔哩', icon: 'bilibili.ico', open: () => relay.openBilibili() },
+  segmentfault: { name: '思否', open: () => relay.openSegmentfault() },
 }
 const platformEntries = Object.entries(platforms)
 const accountEntries = platformEntries
 let enabledPlatforms = []
 const enabledEntries = () => platformEntries.filter(([id]) => enabledPlatforms.includes(id))
-const hasAccount = (id) => id === 'douban' || id === 'bilibili' || enabledPlatforms.includes(id)
+const hasAccount = (id) => id === 'douban' || id === 'bilibili' || id === 'segmentfault' || enabledPlatforms.includes(id)
 const availableAccounts = () => accountEntries.filter(([id]) => hasAccount(id))
 const importLabels = {
   pending: '待导入', reading: '读取中', paused: '待继续', downloading: '下载图片中', ready: '已导入', failed: '导入失败',
@@ -37,6 +38,8 @@ let messageIsError = false
 let confirmedWeiboAccount
 let juejinDefaults
 let juejinSettings
+let segmentfaultDefaults
+let segmentfaultSettings
 
 function renderMessage() {
   const target = browserLabel ? 'browser-status' : {
@@ -70,6 +73,7 @@ function renderScreen() {
   byId('back-label').textContent = backToAccounts ? '返回账号列表' :
     screen === 'system-settings' && settingsReturnScreen === 'import' ? '返回导入文章' : '返回工作区'
   if ((screen !== 'system-settings' || browserLabel) && juejinSettings) closeJuejinDefaults()
+  if ((screen !== 'system-settings' || browserLabel) && segmentfaultSettings) closeSegmentfaultDefaults()
   if (managing) byId('open-accounts').setAttribute('aria-current', 'page')
   else byId('open-accounts').removeAttribute('aria-current')
   if (screen === 'import') byId('open-import').setAttribute('aria-current', 'page')
@@ -118,7 +122,7 @@ function platformRun(runs) {
 }
 
 function runAudit(run) {
-  return run?.juejinAudit ?? run?.doubanAudit ?? run?.bilibiliAudit
+  return run?.juejinAudit ?? run?.doubanAudit ?? run?.bilibiliAudit ?? run?.segmentfaultAudit
 }
 
 function runLabel(run) {
@@ -159,6 +163,7 @@ function renderControls(task) {
   byId('edit-platform-settings').disabled = busy || !enabledPlatforms.length
   byId('check-all-accounts').disabled = busy
   renderJuejinDefaultsCard()
+  renderSegmentfaultDefaultsCard()
   const ready = task?.importState === 'ready'
   const canPublish = ready && enabledPlatforms.some((id) => {
     const run = platformRun(task.runs.filter((item) => item.platform === id))
@@ -172,6 +177,11 @@ function renderControls(task) {
 }
 
 function platformIcon(platform) {
+  if (!platform.icon) {
+    const fallback = element('span', platform.name[0], 'platform-icon platform-icon-text')
+    fallback.setAttribute('aria-hidden', 'true')
+    return fallback
+  }
   const icon = document.createElement('img')
   icon.className = 'platform-icon'
   icon.src = platform.icon
@@ -259,12 +269,13 @@ function publicationActions(task, id, run, canClearLocalHistory = false, current
     })))
   }
   if (run?.state === 'publish-uncertain' && run.draftId &&
-      (id === 'douban' && !run.doubanCandidateUrl || id === 'bilibili' && !run.bilibiliPostId && !run.articleId)) {
+      (id === 'douban' && !run.doubanCandidateUrl || id === 'bilibili' && !run.bilibiliPostId && !run.articleId ||
+        id === 'segmentfault' && !run.articleId && run.segmentfaultFingerprint)) {
     const verify = element('form', '', 'platform-actions')
     const input = element('input')
     input.type = 'url'
     input.required = true
-    input.placeholder = id === 'bilibili' ? '公开的哔哩哔哩专栏链接' : '公开的豆瓣日记链接'
+    input.placeholder = id === 'bilibili' ? '公开的哔哩哔哩专栏链接' : id === 'segmentfault' ? '公开的思否文章链接' : '公开的豆瓣日记链接'
     input.setAttribute('aria-label', input.placeholder)
     const submit = element('button', '核对链接', 'quiet')
     submit.prepend(buttonIcon('check'))
@@ -332,11 +343,15 @@ function publicationLinks(task, id, run) {
   const pending = run?.state === 'publish-uncertain'
   const published = run?.state === 'published'
   const zhihuUrl = zhihuPublicationUrl(run)
-  const url = publishedArticleUrl(run)
+  const segmentfaultUrl = id === 'segmentfault' && pending && /^[1-9]\d*$/.test(run.articleId ?? '') ?
+    `https://segmentfault.com/a/${run.articleId}` : ''
+  const url = publishedArticleUrl(run) || segmentfaultUrl
   const open = async () => {
-    if (id === 'zhihu') {
+    if (segmentfaultUrl) {
+      await showPublishResult(await relay.openSegmentfaultResult(task.id, run.id), id)
+    } else if (id === 'zhihu') {
       await showPublishResult(await relay.openZhihuArticle(task.id, run.id), id)
-    } else if (id === 'jianshu' || id === 'douban' || id === 'bilibili') {
+    } else if (id === 'jianshu' || id === 'douban' || id === 'bilibili' || id === 'segmentfault') {
       await showPublishResult(await relay.showArticle(task.id, run.id), id)
     } else {
       await (id === 'weibo' ? relay.openWeiboResult(task.id, run.id) : relay.openJuejinResult(task.id, run.id))
@@ -357,6 +372,10 @@ function publicationLinks(task, id, run) {
   }
   if (id === 'bilibili' && pending) {
     links.append(button('document', '打开哔哩哔哩图文管理', 'quiet', () => void runAction(() => relay.openBilibiliResult(task.id, run.id))))
+  }
+  if (id === 'segmentfault' && pending && !segmentfaultUrl) {
+    links.append(button('document', '打开思否文章记录', 'quiet',
+      () => void runAction(() => relay.openSegmentfaultResult(task.id, run.id))))
   }
   if (pending && zhihuUrl) line('核对链接', platformLink(zhihuUrl, zhihuUrl, open))
   if (id === 'weibo' && !url && run?.draftId && (pending || published)) {
@@ -595,28 +614,32 @@ function closeJuejinDefaults() {
   byId('juejin-defaults-dialog').close()
 }
 
-function renderJuejinTags() {
-  const { tags, found, account, saving, searching } = juejinSettings
+function renderTagChoices(platform, settings, refresh, full) {
+  const { tags, found, saving } = settings
   const selected = new Set(tags.map(({ id }) => id))
-  const full = account.tagLimit !== undefined && tags.length >= account.tagLimit
-  byId('juejin-selected-tags').replaceChildren(...tags.map((tag) => {
+  byId(`${platform}-selected-tags`).replaceChildren(...tags.map((tag) => {
     const control = button('close', tag.name, 'quiet juejin-selected-tag', () => {
-      juejinSettings.tags = tags.filter(({ id }) => id !== tag.id)
-      renderJuejinTags()
-      byId('juejin-tag-query').focus()
+      settings.tags = tags.filter(({ id }) => id !== tag.id)
+      refresh()
+      byId(`${platform}-tag-query`).focus()
     })
     control.setAttribute('aria-label', `移除标签 ${tag.name}`)
     control.disabled = saving
     return control
   }))
-  byId('juejin-tag-results').replaceChildren(...found.filter(({ id }) => !selected.has(id)).map((tag) => {
+  byId(`${platform}-tag-results`).replaceChildren(...found.filter(({ id }) => !selected.has(id)).map((tag) => {
     const control = button('check', tag.name, 'secondary', () => {
-      juejinSettings.tags.push(tag)
-      renderJuejinTags()
+      settings.tags.push(tag)
+      refresh()
     })
     control.disabled = full || saving
     return control
   }))
+}
+
+function renderJuejinTags() {
+  const { tags, account, saving, searching } = juejinSettings
+  renderTagChoices('juejin', juejinSettings, renderJuejinTags, account.tagLimit !== undefined && tags.length >= account.tagLimit)
   byId('juejin-category').disabled = saving
   byId('juejin-tag-query').disabled = saving
   byId('juejin-search-tags').disabled = saving || searching
@@ -662,6 +685,82 @@ async function searchJuejinTags() {
   } finally {
     settings.searching = false
     if (settings === juejinSettings) renderJuejinTags()
+  }
+}
+
+function segmentfaultSettingsMessage(text, error = false) {
+  const node = byId('segmentfault-defaults-status')
+  node.textContent = text
+  node.classList.toggle('error', error)
+}
+
+function renderSegmentfaultDefaultsCard() {
+  const enabled = enabledPlatforms.includes('segmentfault')
+  const loaded = enabled && segmentfaultDefaults
+  const edit = byId('open-segmentfault-defaults')
+  edit.hidden = !enabled
+  edit.disabled = busy
+  byId('segmentfault-defaults-account').textContent = loaded ? loaded.account.name : ''
+  const tags = byId('segmentfault-default-tags')
+  tags.hidden = !loaded
+  if (!loaded) return
+  if (loaded.tags.length) tags.replaceChildren(...loaded.tags.map(({ name }) => element('span', name, 'juejin-summary-tag')))
+  else tags.textContent = '未设置'
+}
+
+async function loadSegmentfaultDefaults() {
+  const status = byId('segmentfault-defaults-card-status')
+  status.classList.remove('error')
+  if (!enabledPlatforms.includes('segmentfault')) {
+    segmentfaultDefaults = undefined
+    status.textContent = '请先在上方启用思否并保存。'
+  } else {
+    status.textContent = '正在读取思否默认标签…'
+    try {
+      segmentfaultDefaults = await relay.getSegmentfaultDefaults()
+      status.textContent = ''
+    } catch (error) {
+      segmentfaultDefaults = undefined
+      status.textContent = errorText(error)
+      status.classList.add('error')
+    }
+  }
+  renderSegmentfaultDefaultsCard()
+}
+
+function closeSegmentfaultDefaults() {
+  segmentfaultSettings = undefined
+  byId('segmentfault-defaults-dialog').close()
+}
+
+function renderSegmentfaultTags() {
+  const { tags, saving, searching } = segmentfaultSettings
+  renderTagChoices('segmentfault', segmentfaultSettings, renderSegmentfaultTags, false)
+  byId('segmentfault-tag-query').disabled = saving
+  byId('segmentfault-search-tags').disabled = saving || searching
+  byId('segmentfault-close-defaults').disabled = saving
+  byId('segmentfault-save-defaults').disabled = saving || searching || !tags.length
+}
+
+async function searchSegmentfaultTags() {
+  const settings = segmentfaultSettings
+  if (!settings || settings.saving || settings.searching) return
+  const query = byId('segmentfault-tag-query').value.trim()
+  if (!query) return segmentfaultSettingsMessage('请输入要搜索的标签。', true)
+  settings.searching = true
+  settings.found = []
+  segmentfaultSettingsMessage('正在搜索思否标签…')
+  renderSegmentfaultTags()
+  try {
+    const tags = await relay.searchSegmentfaultTags(settings.account.id, query)
+    if (settings !== segmentfaultSettings) return
+    settings.found = tags
+    segmentfaultSettingsMessage(tags.length ? '' : '没有找到匹配的标签。')
+  } catch (error) {
+    if (settings === segmentfaultSettings) segmentfaultSettingsMessage(errorText(error), true)
+  } finally {
+    settings.searching = false
+    if (settings === segmentfaultSettings) renderSegmentfaultTags()
   }
 }
 
@@ -810,6 +909,57 @@ if (relay) {
     }
   })
 
+  const segmentfaultDialog = byId('segmentfault-defaults-dialog')
+  const openSegmentfaultDefaults = byId('open-segmentfault-defaults')
+  openSegmentfaultDefaults.addEventListener('click', async () => {
+    if (busy) return
+    await runAction(loadSegmentfaultDefaults)
+    if (!segmentfaultDefaults || screen !== 'system-settings' || browserLabel) return
+    segmentfaultSettings = { account: segmentfaultDefaults.account, tags: [...segmentfaultDefaults.tags],
+      found: [], saving: false, searching: false }
+    byId('segmentfault-defaults-dialog-account').textContent = segmentfaultSettings.account.name
+    const input = byId('segmentfault-tag-query')
+    input.value = ''
+    segmentfaultSettingsMessage('')
+    renderSegmentfaultTags()
+    segmentfaultDialog.showModal()
+    input.focus()
+  })
+  byId('segmentfault-close-defaults').addEventListener('click', closeSegmentfaultDefaults)
+  segmentfaultDialog.addEventListener('cancel', (event) => {
+    event.preventDefault()
+    if (!segmentfaultSettings?.saving) closeSegmentfaultDefaults()
+  })
+  segmentfaultDialog.addEventListener('close', () => openSegmentfaultDefaults.focus())
+  byId('segmentfault-search-tags').addEventListener('click', () => void searchSegmentfaultTags())
+  byId('segmentfault-tag-query').addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return
+    event.preventDefault()
+    void searchSegmentfaultTags()
+  })
+  byId('segmentfault-defaults-form').addEventListener('submit', async (event) => {
+    event.preventDefault()
+    const settings = segmentfaultSettings
+    if (!settings || byId('segmentfault-save-defaults').disabled) return
+    settings.saving = true
+    segmentfaultSettingsMessage('正在保存思否默认标签…')
+    renderSegmentfaultTags()
+    try {
+      const tags = await relay.saveSegmentfaultDefaults(settings.account.id, settings.tags)
+      if (settings !== segmentfaultSettings) return
+      segmentfaultDefaults = { account: settings.account, tags }
+      renderSegmentfaultDefaultsCard()
+      byId('segmentfault-defaults-card-status').textContent = '思否默认标签已保存。'
+      closeSegmentfaultDefaults()
+    } catch (error) {
+      if (settings === segmentfaultSettings) {
+        settings.saving = false
+        segmentfaultSettingsMessage(errorText(error), true)
+        renderSegmentfaultTags()
+      }
+    }
+  })
+
   const releaseLink = byId('open-releases')
   releaseLink.addEventListener('click', () => {
     void relay.openReleases().catch((error) => message(errorText(error), true))
@@ -872,12 +1022,14 @@ if (relay) {
       screen = 'system-settings'
       renderPlatformSettingsSummary()
       juejinDefaults = undefined
+      segmentfaultDefaults = undefined
       renderJuejinDefaultsCard()
+      renderSegmentfaultDefaultsCard()
       message('')
       renderScreen()
       byId('system-settings-workspace').scrollTop = 0
       byId('workspace-heading').focus()
-      await loadJuejinDefaults()
+      await Promise.all([loadJuejinDefaults(), loadSegmentfaultDefaults()])
     } else {
       settings.hidePopover()
     }
@@ -916,6 +1068,7 @@ if (relay) {
         message('发布平台设置已保存。')
         for (const id of newlyEnabled) void checkAccount(id).catch(() => {})
         if (previous.includes('juejin') !== enabledPlatforms.includes('juejin')) await loadJuejinDefaults()
+        if (previous.includes('segmentfault') !== enabledPlatforms.includes('segmentfault')) await loadSegmentfaultDefaults()
       } catch (error) {
         savingPlatforms = false
         renderPlatformSelection()

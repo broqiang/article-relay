@@ -134,6 +134,20 @@
             </dl>
             <p id="juejin-defaults-card-status" class="status" role="status"></p>
           </section>
+          <section class="defaults-settings-card" aria-labelledby="segmentfault-defaults-heading">
+            <header class="accounts-panel-header">
+              <div class="defaults-settings-identity">
+                <span class="platform-icon platform-icon-text" aria-hidden="true">思</span>
+                <div class="defaults-settings-title">
+                  <h4 id="segmentfault-defaults-heading">思否默认标签</h4>
+                  <span id="segmentfault-defaults-account" class="muted"></span>
+                </div>
+              </div>
+              <button id="open-segmentfault-defaults" type="button" class="secondary" aria-haspopup="dialog" hidden>编辑默认标签</button>
+            </header>
+            <div id="segmentfault-default-tags" class="juejin-tag-list" hidden></div>
+            <p id="segmentfault-defaults-card-status" class="status" role="status"></p>
+          </section>
         </section>
         <p id="system-settings-status" class="status" role="status"></p>
       </div>
@@ -179,6 +193,28 @@
       <footer class="settings-footer">
         <button id="juejin-close-defaults" type="button" class="quiet">取消</button>
         <button id="juejin-save-defaults" type="submit" class="primary">保存</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="segmentfault-defaults-dialog" aria-labelledby="segmentfault-defaults-dialog-heading">
+    <form id="segmentfault-defaults-form" class="settings-form">
+      <h3 id="segmentfault-defaults-dialog-heading">思否默认标签</h3>
+      <div class="settings-body">
+        <p id="segmentfault-defaults-dialog-account" class="status"></p>
+        <div class="juejin-defaults-field">
+          <label for="segmentfault-tag-query">默认标签</label>
+          <div id="segmentfault-selected-tags" class="juejin-tag-list" role="group" aria-label="已选标签"></div>
+          <div class="juejin-tag-search">
+            <input id="segmentfault-tag-query" type="search" placeholder="输入标签名称" maxlength="100">
+            <button id="segmentfault-search-tags" type="button" class="secondary"><svg class="button-icon" aria-hidden="true"><use href="button-icons.svg#search"></use></svg>搜索</button>
+          </div>
+          <div id="segmentfault-tag-results" class="juejin-tag-list" role="group" aria-label="标签搜索结果"></div>
+        </div>
+        <p id="segmentfault-defaults-status" class="status" role="status"></p>
+      </div>
+      <footer class="settings-footer">
+        <button id="segmentfault-close-defaults" type="button" class="quiet">取消</button>
+        <button id="segmentfault-save-defaults" type="submit" class="primary">保存</button>
       </footer>
     </form>
   </dialog>

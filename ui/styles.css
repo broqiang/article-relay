@@ -118,6 +118,7 @@ h2 { font-size: 15px; font-weight: 650; }
 .account-entry:hover:not(:disabled), .account-entry[aria-current] { background: #eff4fd; border-color: #d6e1f3; }
 .account-arrow { grid-column: 3; grid-row: 1 / 3; color: var(--muted); font-size: 21px; line-height: 1; }
 .platform-icon { display: block; flex: none; padding: 4px; border-radius: 11px; background: #f3f5f9; object-fit: contain; }
+.platform-icon-text { display: grid; place-items: center; width: 40px; height: 40px; font-weight: 600; }
 input, button { font: inherit; }
 
 input {

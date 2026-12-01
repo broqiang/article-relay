@@ -15,7 +15,11 @@ import { Juejin, juejinArticleId, juejinArticles, juejinArticleUrl, juejinDefaul
 import { juejinMarkdown } from './juejin-markdown.js'
 import { publishJuejinDraft } from './juejin-publish.js'
 import { monitorJuejinPublishResponse, type JuejinPublishDiagnostic } from './juejin-publish-response.js'
-import { blockingPublication, canCheckJuejinAudit, canOpenDraft, clearPublishedRun, errorMessage, platformNames, publishMissingPlatforms, TaskStore, type Platform, type SyncRun, type Task } from './tasks.js'
+import { parseSegmentfaultTags, readSegmentfaultEditorDraft, searchSegmentfaultTags, Segmentfault, segmentfaultArticleId, segmentfaultArticleUrl, segmentfaultDraftFingerprint,
+  segmentfaultDraftUrl, segmentfaultLoginUrl, segmentfaultOrigin, segmentfaultPublishEndpoint, segmentfaultRepostFields,
+  segmentfaultSubmission, watchSegmentfaultEditor, type SegmentfaultTag } from './segmentfault.js'
+import { blockingPublication, canCheckJuejinAudit, canOpenDraft, clearPublishedRun, errorMessage, finishSegmentfaultManual,
+  isLegacySegmentfaultDraftHandoff, platformNames, publishMissingPlatforms, restoreSegmentfaultDraft, TaskStore, type Platform, type SyncRun, type Task } from './tasks.js'
 import { inspectWeChatScript, wechatArticleUrl, type PageResult } from './wechat.js'
 import { Weibo, findWeiboPublishedUrl, isWeiboSsoCallback, weiboArticleUrl, weiboDraftUrl, weiboEditor, weiboHistoryUrl, weiboHome, type WeiboAccount } from './weibo.js'
 import { checkWeiboArticle, publishWeiboDraft } from './weibo-publish.js'
@@ -173,6 +177,16 @@ async function createWindow(): Promise<void> {
     new URL(jianshuHome).origin, 'https://open.weixin.qq.com', 'https://graph.qq.com',
   ])
   const jianshu = new Jianshu((url, init) => jianshuSession.fetch(url, init))
+  const segmentfaultSession = session.fromPartition('persist:segmentfault')
+  const segmentfaultView = siteView(segmentfaultSession, [segmentfaultOrigin])
+  const segmentfaultEditorView = siteView(segmentfaultSession, [segmentfaultOrigin], false)
+  let segmentfaultTagView: WebContentsView | undefined
+  let segmentfaultTagOwner: string | undefined
+  const segmentfaultTagResults = new Map<string, SegmentfaultTag>()
+  const segmentfault = new Segmentfault((url, init) => segmentfaultSession.fetch(url, init),
+    (url, init) => net.fetch(url, init), segmentfaultSession.getUserAgent(),
+    async () => (await segmentfaultSession.cookies.get({ url: segmentfaultOrigin, name: 'PHPSESSID' }))[0]?.value,
+    (id) => readSegmentfaultEditorDraft(segmentfaultEditorView.webContents, id))
   const bilibiliSession = session.fromPartition('persist:bilibili')
   const bilibiliView = siteView(bilibiliSession, [
     new URL(bilibiliLoginUrl).origin, new URL(bilibiliHome).origin,
@@ -207,11 +221,41 @@ async function createWindow(): Promise<void> {
         new URL(details.url).pathname === '/content_api/v1/article/publish') observeJuejinDispatch?.()
     callback({})
   })
-  const publicationSites = { zhihu, weibo, juejin, jianshu, douban, bilibili }
-  const publicationSessions = { zhihu: zhihuSession, weibo: weiboSession, juejin: juejinSession, jianshu: jianshuSession, douban: doubanSession, bilibili: bilibiliSession }
-  const publicationViews = { zhihu: zhihuView, weibo: weiboView, juejin: juejinView, jianshu: jianshuView, douban: doubanView, bilibili: bilibiliEditorView }
+  const publicationSites = { zhihu, weibo, juejin, jianshu, douban, bilibili, segmentfault }
+  const publicationSessions = { zhihu: zhihuSession, weibo: weiboSession, juejin: juejinSession, jianshu: jianshuSession, douban: doubanSession, bilibili: bilibiliSession, segmentfault: segmentfaultSession }
+  const publicationViews = { zhihu: zhihuView, weibo: weiboView, juejin: juejinView, jianshu: jianshuView, douban: doubanView, bilibili: bilibiliEditorView, segmentfault: segmentfaultView }
   let activeView: WebContentsView | undefined
   let activeDraft: { taskId: string; runId: string } | undefined
+  let segmentfaultManual: { runId: string; watch: Awaited<ReturnType<typeof watchSegmentfaultEditor>>;
+    requestId?: number; rejected?: boolean } | undefined
+  const segmentfaultPublishFilter = { urls: [segmentfaultPublishEndpoint] }
+  segmentfaultSession.webRequest.onBeforeRequest(segmentfaultPublishFilter, (details, callback) => {
+    const draft = activeDraft
+    const handoff = segmentfaultManual
+    if (!draft || handoff?.runId !== draft.runId || details.webContentsId !== segmentfaultView.webContents.id ||
+        details.method !== 'POST') return callback({})
+    void serial(async () => {
+      const run = tasks.get(draft.taskId).runs.find(({ id }) => id === draft.runId)
+      if (run?.state !== 'saved' || run.articleId) return false
+      await writeRun(draft.taskId, { ...run, state: 'publishing', finishedAt: undefined, error: undefined })
+      handoff.requestId = details.id
+      handoff.rejected = false
+      return true
+    }).then((allowed) => callback({ cancel: !allowed }), () => callback({ cancel: true }))
+  })
+  segmentfaultSession.webRequest.onCompleted(segmentfaultPublishFilter, (details) => {
+    const draft = activeDraft
+    const handoff = segmentfaultManual
+    if (!draft || handoff?.runId !== draft.runId || handoff.requestId !== details.id ||
+        ![400, 401, 403, 422].includes(details.statusCode)) return
+    handoff.rejected = true
+    void serial(async () => {
+      const run = tasks.get(draft.taskId).runs.find(({ id }) => id === draft.runId)
+      if (!run) return
+      const next = finishSegmentfaultManual(run, undefined, true)
+      if (next !== run) await writeRun(draft.taskId, next)
+    }).catch(() => {})
+  })
   let bilibiliManual: { runId: string; draftId: string; watch: Awaited<ReturnType<typeof watchBilibiliSubmission>> } | undefined
   let doubanManualRequest: { id: number; runId: string } | undefined
   let doubanManualSubmission: { runId: string; completedAt: number } | undefined
@@ -578,6 +622,26 @@ async function createWindow(): Promise<void> {
 
   async function refreshPublication(taskId: string, run: SyncRun & { draftId: string }, manual: boolean) {
     assertPlatformEnabled(run.platform)
+    if (run.platform === 'segmentfault') {
+      if (!run.articleId) {
+        if (manual && segmentfaultManual?.runId !== run.id && isLegacySegmentfaultDraftHandoff(run)) {
+          const draft = await segmentfault.draft(run.owner, run.draftId).catch(() => undefined)
+          if (draft && segmentfaultDraftFingerprint(draft) === run.segmentfaultFingerprint) {
+            const saved = restoreSegmentfaultDraft(run)
+            await writeRun(taskId, saved)
+            return { checkNotice: saved.error }
+          }
+        }
+        return { checkNotice: '思否尚未返回可关联的文章编号，请到思否核对发布记录。' }
+      }
+      const status = await segmentfault.publication(run.owner, run.articleId).catch(() => undefined)
+      if (status === 'published') return recordPublished(taskId, { ...run, segmentfaultAudit: undefined }, segmentfaultArticleUrl(run.articleId))
+      const audit = status === 'reviewing' || status === 'rejected' ? status : run.segmentfaultAudit
+      const notice = audit === 'reviewing' ? '思否已收稿，正在审核。' : audit === 'rejected' ?
+        '思否文章审核未通过，请打开思否文章页面查看。' : '思否已返回文章编号，公开状态待核对。'
+      if (audit !== run.segmentfaultAudit || notice !== run.error) await writeRun(taskId, { ...run, segmentfaultAudit: audit, error: notice })
+      return { checkNotice: notice, reviewing: audit === 'reviewing' }
+    }
     if (run.platform === 'bilibili') {
       const reply = bilibiliManual?.runId === run.id ? bilibiliManual.watch.result() : undefined
       if (reply?.code === 0 && (reply.id || reply.articleId)) {
@@ -677,6 +741,7 @@ async function createWindow(): Promise<void> {
     let url: string | undefined
     if (run.platform === 'douban') url = doubanArticleUrl(run.publishedUrl)
     if (run.platform === 'bilibili') url = bilibiliArticleUrl(run.publishedUrl)
+    if (run.platform === 'segmentfault' && run.articleId) url = segmentfaultArticleUrl(run.articleId)
     if (run.platform === 'jianshu') url = jianshuArticleUrl(run.publishedUrl ?? '')
     if (run.platform === 'weibo') url = weiboArticleUrl(run.publishedUrl ?? '') || (await checkWeiboHistory(run))?.url
     if (run.platform === 'zhihu') url = articleUrl(run.draftId)
@@ -689,7 +754,8 @@ async function createWindow(): Promise<void> {
     const siteSession = publicationSessions[run.platform]
     const bilibiliStatus = run.platform === 'bilibili' ? (run.articleId ? await bilibili.publicArticle(run.owner, run.articleId) :
       await bilibili.publicPost(run.owner, new URL(url).pathname.split('/').pop()!)) : undefined
-    const missing = run.platform === 'bilibili' ? bilibiliStatus === 'missing' :
+    const segmentfaultStatus = run.platform === 'segmentfault' && run.articleId ? await segmentfault.publication(run.owner, run.articleId) : undefined
+    const missing = run.platform === 'segmentfault' ? segmentfaultStatus === 'missing' : run.platform === 'bilibili' ? bilibiliStatus === 'missing' :
       run.platform === 'juejin' ? await juejin.articleMissing(juejinArticleId(url)!) :
       await publicationUrlStatus((address, init) => siteSession.fetch(address, init), url) === 'missing'
     if (!missing) {
@@ -698,6 +764,7 @@ async function createWindow(): Promise<void> {
         : run.platform === 'juejin'
           ? await juejin.publicArticle(juejinArticleId(url)!, run.draftId).catch(() => false)
           : run.platform === 'bilibili' ? bilibiliStatus === 'published'
+          : run.platform === 'segmentfault' ? segmentfaultStatus === 'published'
           : run.platform === 'douban' ? await douban.publicArticle(url, run.owner)
           : run.platform === 'jianshu'
             ? (await jianshu.publication(run.owner, jianshuDraft(run)).catch(() => undefined))?.url === url
@@ -878,6 +945,39 @@ async function createWindow(): Promise<void> {
     assertCanPublish(tasks.get(taskId), run.platform)
     if (run.platform === 'douban') return publishSavedDouban(taskId, run)
     if (run.platform === 'bilibili') return publishSavedBilibili(taskId, run)
+    if (run.platform === 'segmentfault') {
+      const draft = await segmentfault.draft(run.owner, run.draftId)
+      if (!draft || segmentfaultDraftFingerprint(draft) !== run.segmentfaultFingerprint) {
+        const notice = '思否草稿标题、正文或图片发生变化，请重新同步后再发布。'
+        await writeRun(taskId, { ...run, state: 'failed', error: notice, finishedAt: new Date().toISOString() })
+        throw new Error(notice)
+      }
+      const article = tasks.get(taskId).article
+      if (!article) throw new Error('请先完成公众号文章导入。')
+      let dispatched = false
+      const defaultTags = draft.tags.length ? undefined : await tasks.segmentfaultDefaults(run.owner)
+      const result = await segmentfault.publish(run.owner, draft, article.sourceUrl, async () => {
+        await writeRun(taskId, { ...run, state: 'publishing', finishedAt: undefined, error: undefined })
+        dispatched = true
+        progress(taskId, '正在提交思否转载文章…')
+        show()
+      }, defaultTags).catch((error) => {
+        if (!dispatched) throw error
+        return undefined
+      })
+      if (result?.rejected) {
+        const notice = `思否草稿已保存。${result.rejected} 可打开草稿继续处理。`
+        await writeRun(taskId, { ...run, state: 'saved', error: notice, finishedAt: new Date().toISOString() })
+        return { saved: true, publishNotice: notice }
+      }
+      const notice = '思否发布结果待核对，请点击「刷新状态」。'
+      const submitted = { ...run, state: 'publish-uncertain' as const, articleId: result?.id,
+        segmentfaultAudit: result?.reviewing ? 'reviewing' as const : undefined, finishedAt: new Date().toISOString(), error: notice }
+      await writeRun(taskId, submitted)
+      const checked = await refreshPublication(taskId, submitted, false)
+      if ('published' in checked) return checked
+      return { publishNotice: checked.checkNotice, reviewing: checked.reviewing }
+    }
     await writeRun(taskId, { ...run, state: 'publishing', finishedAt: undefined, error: undefined })
     const name = platformNames[run.platform]
     progress(taskId, `正在提交${name}文章…`)
@@ -992,7 +1092,13 @@ async function createWindow(): Promise<void> {
         await writeRun(task.id, run, missingId)
         if (missingId) progress(task.id, `原草稿已失效，正在新建${name}草稿…`)
       }
-      if (platform === 'bilibili') {
+      if (platform === 'segmentfault') {
+        const draft = await segmentfault.saveDraft(account.id, article, existing, saveProgress, readImage, uploading,
+          async (html, images) => (await window.webContents.executeJavaScript(
+            `(${juejinMarkdown.toString()})(${JSON.stringify(html)}, ${JSON.stringify(images)})`)).markdown)
+        draftId = draft.id
+        run = { ...run, segmentfaultFingerprint: draft.fingerprint }
+      } else if (platform === 'bilibili') {
         const pictures = new Map<string, Awaited<ReturnType<typeof bilibili.upload>>>()
         const sources = [...new Set(article.images)]
         for (const [index, source] of sources.entries()) {
@@ -1060,6 +1166,16 @@ async function createWindow(): Promise<void> {
     const account = await juejin.account()
     if (!account) throw new Error('请先在应用内登录掘金。')
     if (owner !== undefined && account.id !== owner) throw new Error('掘金账号已切换，请重新打开发布默认值。')
+    return account
+  }
+
+  async function segmentfaultSettingsAccount(owner?: string) {
+    assertPlatformEnabled('segmentfault')
+    const account = await segmentfault.account()
+    if (!account) throw new Error('请先在应用内登录思否。')
+    if (owner !== undefined && account.id !== owner) throw new Error('思否账号已切换，请重新打开默认标签设置。')
+    if (segmentfaultTagOwner !== account.id) segmentfaultTagResults.clear()
+    segmentfaultTagOwner = account.id
     return account
   }
 
@@ -1156,7 +1272,19 @@ async function createWindow(): Promise<void> {
         if ((error as NodeJS.ErrnoException).code !== 'ERR_ABORTED') throw error
       }
     },
+    'relay:open-segmentfault': async () => {
+      show(segmentfaultView, '思否账号')
+      try {
+        await segmentfaultView.webContents.loadURL(segmentfaultLoginUrl)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ERR_ABORTED') throw error
+      }
+    },
     'relay:account': async ({ platform }: { platform?: Platform } = {}) => {
+      if (platform === 'segmentfault') {
+        const account = await segmentfault.account()
+        return { name: account?.name ?? null }
+      }
       if (platform === 'douban') {
         return { signedIn: await checkDoubanAccount(doubanSession, (options) => net.request(options)) }
       }
@@ -1185,6 +1313,30 @@ async function createWindow(): Promise<void> {
       await juejinSettingsAccount(account.id)
       await tasks.saveJuejinDefaults(account.id, validated)
       return validated
+    }),
+    'relay:segmentfault-defaults': async () => {
+      const account = await segmentfaultSettingsAccount()
+      return { account, tags: await tasks.segmentfaultDefaults(account.id) }
+    },
+    'relay:segmentfault-tags': (action?: Action) => serial(async () => {
+      const query = typeof action?.query === 'string' ? action.query.trim() : ''
+      if (!query || query.length > 100 || !action?.owner) throw new Error('请输入有效的思否标签名称。')
+      const account = await segmentfaultSettingsAccount(action.owner)
+      const view = segmentfaultTagView ??= siteView(segmentfaultSession, [segmentfaultOrigin], false)
+      const tags = await searchSegmentfaultTags(view.webContents, query)
+      await segmentfaultSettingsAccount(account.id)
+      for (const tag of tags) segmentfaultTagResults.set(tag.id, tag)
+      return tags
+    }),
+    'relay:save-segmentfault-defaults': (action?: Action) => serial(async () => {
+      const selected = parseSegmentfaultTags(action?.defaults)
+      if (!action?.owner || !selected?.length) throw new Error('请至少选择一个思否标签。')
+      const account = await segmentfaultSettingsAccount(action.owner)
+      const old = new Map((await tasks.segmentfaultDefaults(account.id)).map((tag) => [tag.id, tag]))
+      const tags = selected.map(({ id }) => segmentfaultTagResults.get(id) ?? old.get(id))
+      if (!tags.every((tag): tag is SegmentfaultTag => tag !== undefined)) throw new Error('请搜索并选择思否标签。')
+      await tasks.saveSegmentfaultDefaults(account.id, tags)
+      return tags
     }),
     'relay:tasks': () => tasks.list(),
     'relay:delete-publication': (action?: Action) => serial(() => deletePublication(selectedTask(action), action?.runId)),
@@ -1216,6 +1368,20 @@ async function createWindow(): Promise<void> {
     }),
     'relay:hide-browser': async (action?: Action) => {
       const draft = action?.returnFromDraft ? activeDraft : undefined
+      const segmentfaultHandoff = draft && segmentfaultManual?.runId === draft.runId ? segmentfaultManual : undefined
+      if (draft && segmentfaultHandoff) {
+        const { watch } = segmentfaultHandoff
+        await serial(async () => {
+          await bilibiliEditorTimeout(segmentfaultView.webContents.loadURL('about:blank'), 2_000).catch(() => {})
+          watch.close()
+          segmentfaultManual = undefined
+          const result = await watch.result as ReturnType<typeof segmentfaultSubmission>
+          const run = tasks.get(draft.taskId).runs.find(({ id }) => draft.runId === id)
+          if (!run) return
+          const next = finishSegmentfaultManual(run, result, segmentfaultHandoff.rejected)
+          if (next !== run) await writeRun(draft.taskId, next)
+        })
+      }
       const handoff = draft && bilibiliManual?.runId === draft.runId ? bilibiliManual : undefined
       if (draft && handoff) {
         await serial(async () => {
@@ -1252,6 +1418,29 @@ async function createWindow(): Promise<void> {
       const account = await publicationSites[run.platform].account()
       if (!account || run.owner !== account.id) {
         throw new Error(`请先登录保存这份草稿的${name}账号。`)
+      }
+      if (run.platform === 'segmentfault') {
+        const draft = await segmentfault.draft(run.owner, run.draftId)
+        if (!draft || segmentfaultDraftFingerprint(draft) !== run.segmentfaultFingerprint) throw new Error('思否草稿已变化，请重新同步后再打开。')
+        segmentfaultManual?.watch.close()
+        const contents = segmentfaultView.webContents
+        await bilibiliEditorTimeout(contents.loadURL(segmentfaultDraftUrl(run.draftId)), 15_000)
+        const sourceUrl = task.article?.sourceUrl
+        if (sourceUrl) {
+          await contents.executeJavaScript(`(${segmentfaultRepostFields.toString()})(${JSON.stringify(sourceUrl)})`).catch(() => {})
+        }
+        const watch = await watchSegmentfaultEditor(contents, run.draftId, 'submission')
+        segmentfaultManual = { runId: run.id, watch }
+        void watch.result.then((value) => serial(async () => {
+          const result = value as ReturnType<typeof segmentfaultSubmission>
+          if (!result?.id) return
+          const current = tasks.get(task.id).runs.find(({ id }) => id === run.id)
+          if (!current) return
+          const next = finishSegmentfaultManual(current, result)
+          if (next !== current) await writeRun(task.id, next)
+        })).catch(() => {})
+        show(segmentfaultView, '思否草稿编辑器', { taskId: task.id, runId: run.id })
+        return
       }
       if (run.platform === 'bilibili') {
         if (!await bilibili.draft(run.owner, run.draftId)) throw new Error('这份哔哩哔哩草稿已失效，请在图文管理核对。')
@@ -1340,6 +1529,11 @@ async function createWindow(): Promise<void> {
     'relay:show-article': (action?: Action) => serial(async () => {
       const task = selectedTask(action)
       const run = articleRun(task, action?.runId)
+      if (run.platform === 'segmentfault' && action?.openOnly === true && run.state === 'publish-uncertain' && !run.articleId) {
+        await segmentfaultView.webContents.loadURL(`${segmentfaultOrigin}/u/${encodeURIComponent(run.owner)}/articles`)
+        show(segmentfaultView, '思否文章记录')
+        return
+      }
       if (run.platform === 'bilibili' && run.state === 'publish-uncertain' && action?.openOnly === true) {
         const contents = bilibiliManagementView.webContents
         show(bilibiliManagementView, '哔哩哔哩图文管理')
@@ -1366,6 +1560,7 @@ async function createWindow(): Promise<void> {
       const url = run.platform === 'weibo' ? weiboArticleUrl(run.publishedUrl ?? '') :
         run.platform === 'jianshu' ? jianshuArticleUrl(run.publishedUrl ?? '') :
         run.platform === 'bilibili' ? bilibiliArticleUrl(run.publishedUrl) :
+        run.platform === 'segmentfault' ? (run.articleId ? segmentfaultArticleUrl(run.articleId) : undefined) :
         run.platform === 'douban' ? doubanArticleUrl(run.publishedUrl) : articleUrl(run.draftId)
       if (!url) throw new Error('这次同步没有可查看的文章链接。')
       try {
@@ -1373,7 +1568,7 @@ async function createWindow(): Promise<void> {
       } catch {
         throw new Error('无法打开系统浏览器。你可以复制同步记录中的文章链接后访问。')
       }
-      return { articleOpened: true, needsConfirmation: run.state === 'publish-uncertain' }
+      return { articleOpened: true, needsConfirmation: run.state === 'publish-uncertain' && run.platform !== 'segmentfault' }
     }),
     'relay:open-douban-result': (action?: Action) => serial(async () => {
       const run = articleRun(selectedTask(action), action?.runId)
@@ -1410,6 +1605,15 @@ async function createWindow(): Promise<void> {
     'relay:mark-published': (action?: Action) => serial(async () => {
       const task = selectedTask(action)
       const run = articleRun(task, action?.runId)
+      if (run.platform === 'segmentfault') {
+        if (run.state === 'published') return { publishedUrl: run.publishedUrl }
+        if (run.articleId) return refreshPublication(task.id, run, true)
+        const id = segmentfaultArticleId(action?.url)
+        if (!id || !task.article || !run.segmentfaultFingerprint || !await segmentfault.verifyArticle(
+          run.owner, id, task.article.sourceUrl, run.segmentfaultFingerprint, run.startedAt,
+        ).catch(() => false)) throw new Error('暂未核实该公开文章与草稿的账号、原文链接及内容一致。')
+        return recordPublished(task.id, { ...run, articleId: id, segmentfaultAudit: undefined }, segmentfaultArticleUrl(id))
+      }
       if (run.platform === 'douban') {
         if (run.state === 'published') return { publishedUrl: run.publishedUrl }
         if (run.doubanCandidateUrl || doubanManualLinks.has(run.id)) return refreshPublication(task.id, run, true)
@@ -1499,11 +1703,15 @@ async function createWindow(): Promise<void> {
   window.on('closed', () => {
     weiboAccountWatch?.abort()
     juejinAuditMonitor.close()
+    segmentfaultManual?.watch.close()
+    segmentfaultTagView?.webContents.close()
+    segmentfaultSession.webRequest.onBeforeRequest(null)
+    segmentfaultSession.webRequest.onCompleted(null)
     juejinSession.webRequest.onBeforeRequest(null)
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel)
     zhihuDraftCheckView?.webContents.close()
     for (const view of [sourceView, zhihuView, weiboView, juejinView, jianshuView, doubanView, doubanEditorView,
-      bilibiliView, bilibiliEditorView, bilibiliManagementView]) {
+      bilibiliView, bilibiliEditorView, bilibiliManagementView, segmentfaultView, segmentfaultEditorView]) {
       view.webContents.close()
     }
   })

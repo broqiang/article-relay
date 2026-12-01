@@ -18,9 +18,14 @@ contextBridge.exposeInMainWorld('relay', {
   openJianshu: () => ipcRenderer.invoke('relay:open-jianshu'),
   openDouban: () => ipcRenderer.invoke('relay:open-douban'),
   openBilibili: () => ipcRenderer.invoke('relay:open-bilibili'),
+  openSegmentfault: () => ipcRenderer.invoke('relay:open-segmentfault'),
   getJuejinDefaults: () => ipcRenderer.invoke('relay:juejin-defaults'),
   searchJuejinTags: (owner: string, query: string) => ipcRenderer.invoke('relay:juejin-tags', { owner, query }),
   saveJuejinDefaults: (owner: string, defaults: JuejinDefaults) => ipcRenderer.invoke('relay:save-juejin-defaults', { owner, defaults }),
+  getSegmentfaultDefaults: () => ipcRenderer.invoke('relay:segmentfault-defaults'),
+  searchSegmentfaultTags: (owner: string, query: string) => ipcRenderer.invoke('relay:segmentfault-tags', { owner, query }),
+  saveSegmentfaultDefaults: (owner: string, defaults: import('./segmentfault.js').SegmentfaultTag[]) =>
+    ipcRenderer.invoke('relay:save-segmentfault-defaults', { owner, defaults }),
   checkAccount: (platform?: RelayPlatform) => platform
     ? ipcRenderer.invoke('relay:account', { platform }) : ipcRenderer.invoke('relay:account'),
   listTasks: () => ipcRenderer.invoke('relay:tasks'),
@@ -38,6 +43,7 @@ contextBridge.exposeInMainWorld('relay', {
   showArticle: (taskId: string, runId: string) => ipcRenderer.invoke('relay:show-article', { taskId, runId }),
   openZhihuArticle: (taskId: string, runId: string) => ipcRenderer.invoke('relay:show-article', { taskId, runId, openOnly: true }),
   openBilibiliResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:show-article', { taskId, runId, openOnly: true }),
+  openSegmentfaultResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:show-article', { taskId, runId, openOnly: true }),
   openDoubanResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-douban-result', { taskId, runId }),
   openWeiboResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-weibo-result', { taskId, runId }),
   openJuejinResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-juejin-result', { taskId, runId }),

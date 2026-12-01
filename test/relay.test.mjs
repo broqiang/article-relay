@@ -16,7 +16,9 @@ import { chromiumUserAgent, publicationUrlStatus } from '../dist/browser.js'
 import { Bilibili, bilibiliEditorScript, bilibiliHome, bilibiliPublishEndpoint, checkBilibiliAccount, isBilibiliLoginCallback, watchBilibiliSubmission } from '../dist/bilibili.js'
 import { checkDoubanAccount, Douban, doubanAccountUrl, doubanArticleUrl, doubanDraftFingerprint, doubanDraftUrl } from '../dist/douban.js'
 import { checkJianshuAccount, Jianshu, jianshuArticleUrl, jianshuDraftUrl, jianshuHome } from '../dist/jianshu.js'
-import { blockingPublication, canCheckJuejinAudit, canOpenDraft, clearPublishedRun, publishMissingPlatforms, TaskStore, taskSummary } from '../dist/tasks.js'
+import { checkSegmentfaultAccount, Segmentfault, segmentfaultDraftFingerprint } from '../dist/segmentfault.js'
+import { blockingPublication, canCheckJuejinAudit, canOpenDraft, clearPublishedRun, finishSegmentfaultManual,
+  isLegacySegmentfaultDraftHandoff, publishMissingPlatforms, restoreSegmentfaultDraft, TaskStore, taskSummary } from '../dist/tasks.js'
 import { Juejin, juejinArticleId, juejinDraftUrl, parseJuejinDefaults } from '../dist/juejin.js'
 import { uploadJuejinImage } from '../dist/juejin-images.js'
 import { publishJuejinDraft } from '../dist/juejin-publish.js'
@@ -59,6 +61,10 @@ test('initializes the bridge without CommonJS exports in a sandboxed preload', a
   assert.equal(await bridge.openJianshu(), 'relay:open-jianshu')
   assert.equal(await bridge.openDouban(), 'relay:open-douban')
   assert.equal(await bridge.openBilibili(), 'relay:open-bilibili')
+  assert.equal(await bridge.openSegmentfault(), 'relay:open-segmentfault')
+  assert.equal(await bridge.getSegmentfaultDefaults(), 'relay:segmentfault-defaults')
+  assert.equal(JSON.stringify(await bridge.searchSegmentfaultTags('owner', 'electron')),
+    '{"channel":"relay:segmentfault-tags","args":{"owner":"owner","query":"electron"}}')
   assert.equal(await bridge.getJuejinDefaults(), 'relay:juejin-defaults')
   assert.equal(JSON.stringify(await bridge.searchJuejinTags('123', 'JavaScript')),
     '{"channel":"relay:juejin-tags","args":{"owner":"123","query":"JavaScript"}}')
@@ -69,6 +75,8 @@ test('initializes the bridge without CommonJS exports in a sandboxed preload', a
     '{"channel":"relay:account","args":{"platform":"douban"}}')
   assert.equal(JSON.stringify(await bridge.checkAccount('bilibili')),
     '{"channel":"relay:account","args":{"platform":"bilibili"}}')
+  assert.equal(JSON.stringify(await bridge.checkAccount('segmentfault')),
+    '{"channel":"relay:account","args":{"platform":"segmentfault"}}')
   assert.equal(JSON.stringify(await bridge.deleteTask('task')), '{"channel":"relay:delete-task","args":{"taskId":"task"}}')
   assert.equal(JSON.stringify(await bridge.deletePublication('task', 'run')), '{"channel":"relay:delete-publication","args":{"taskId":"task","runId":"run"}}')
   assert.equal(JSON.stringify(await bridge.publishAll('task')), '{"channel":"relay:publish-all","args":{"taskId":"task"}}')
@@ -131,6 +139,167 @@ test('checks Bilibili account identity and distinguishes signed out from an unav
     await assert.rejects(probe(body), /无法确认哔哩哔哩登录状态/)
   }
   await assert.rejects(checkBilibiliAccount(async () => new Response('<html>登录</html>')), /无法确认哔哩哔哩登录状态/)
+})
+
+test('checks SegmentFault account data even when Electron leaves the response URL empty', async () => {
+  const userAgent = 'Chromium account view user agent'
+  const probe = (body, status = 200) => checkSegmentfaultAccount(async (address, options) => {
+    assert.equal(address, 'https://segmentfault.com/')
+    assert.equal(options.credentials, 'include')
+    assert.equal(options.headers['User-Agent'], userAgent)
+    assert.equal(options.redirect, 'error')
+    return new Response(body, { status, headers: { 'content-type': 'text/html' } })
+  }, userAgent)
+  const page = (global) => `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+    props: { pageProps: { initialState: { global } } },
+  })}</script>`
+  const signedIn = page({ sessionInfo: { login: true }, sessionUser: { user: { slug: 'my_account', name: '测试账号' } } })
+  const signedOut = page({ sessionInfo: { login: false }, sessionUser: null })
+  const unrelatedLinks = '<a href="/u/another">其他用户</a><a href="/u/someone">推荐用户</a>'
+  assert.deepEqual(await probe(signedIn + unrelatedLinks), { id: 'my_account', name: '测试账号' })
+  assert.equal(await probe(signedOut), null)
+  assert.equal(await probe(null, 401), null)
+  await assert.rejects(probe(signedOut, 302), /无法确认思否登录状态/)
+  await assert.rejects(probe(signedIn, 410), /无法确认思否登录状态/)
+  await assert.rejects(probe('<html>服务暂不可用</html>'), /无法确认思否登录状态/)
+  await assert.rejects(probe(unrelatedLinks), /无法确认思否登录状态/)
+  await assert.rejects(probe(page({ sessionInfo: { login: true }, sessionUser: null })), /无法确认思否登录状态/)
+})
+
+test('confirms images and reuses the exact SegmentFault draft before submitting a repost', async () => {
+  const origin = 'https://segmentfault.com'
+  const sourceUrl = 'https://mp.weixin.qq.com/s/example'
+  const original = 'https://mmbiz.qpic.cn/one'
+  const image = 'https://image-static.segmentfault.com/123/a.png'
+  const article = { sourceUrl, title: '测试文章', html: '<p>正文</p><img data-relay-image="0">', images: [original] }
+  const html = (initialState, body = '') => new Response(`${body}<script id="__NEXT_DATA__">${JSON.stringify({
+    props: { pageProps: { initialState } },
+  })}</script>`, { headers: { 'content-type': 'text/html' } })
+  const global = { sessionInfo: { login: true }, sessionUser: { user: { slug: 'owner' } } }
+  const calls = []
+  let stored
+  let breakImage = false
+  let breakRead = false
+  let interrupted = false
+  let blocked = false
+  let publicVisible = false
+  const adapter = new Segmentfault(async (address, options) => {
+    const url = new URL(address)
+    if (url.pathname === '/') return html({ global })
+    if (url.pathname === '/write') return html({ global, editor: { detail: { draft: breakRead ? { ...stored, text: '图片丢失' } : stored } } })
+    if (url.pathname === '/a/456') return html({ articleDetail: { artDetail: { 456: {
+      article: { id: 456, status_key: 'rejected', user: { url: '/u/owner' } },
+    } } } })
+    assert.equal(options.credentials, 'include')
+    assert.equal(options.headers.Authorization, 'Bearer test-token')
+    calls.push(`${options.method} ${url.pathname}`)
+    if (url.pathname === '/gateway/image') {
+      assert.equal(options.body.get('image').type, 'image/png')
+      return Response.json(breakImage ? { error: 'failed' } : { result: image })
+    }
+    const body = JSON.parse(options.body)
+    if (url.pathname.startsWith('/gateway/draft')) {
+      stored = { ...body, id: '123' }
+      return Response.json({ id: '123' })
+    }
+    assert.equal(address, `${origin}/gateway/article`)
+    assert.deepEqual(body, { title: article.title, text: stored.text, tags: ['19'], draft_id: '123',
+      blog_id: '0', type: 2, url: sourceUrl, cover: '', license: 0, log: '' })
+    assert.equal(calls.at(-2), 'persist publishing')
+    if (interrupted) throw new Error('connection lost')
+    if (blocked) return Response.json({ tags: '请选择标签' }, { status: 400 })
+    return Response.json({ data: { id: 456 }, msg: '已进入审核' })
+  }, async (address, options) => {
+    assert.equal(address, `${origin}/a/456`)
+    assert.equal(options.credentials, 'omit')
+    if (!publicVisible) return new Response(null, { status: 404 })
+    return html({ articleDetail: { artDetail: { 456: {
+      article: { id: '456', status_key: 'available', parsed_text: '', user: { url: '/u/owner' } },
+    } } } }, '<article class="article fmt article-content "><p>正文</p></article>')
+  }, 'browser UA', async () => 'test-token')
+  const ids = []
+  const save = (id) => adapter.saveDraft('owner', article, id, async (saved) => { ids.push(saved) },
+    async (url) => {
+      assert.equal(url, original)
+      return new Blob(['data'], { type: 'image/png' })
+    }, () => {}, async (_html, images) => `正文\n\n![](${images[0]})`)
+  breakImage = true
+  await assert.rejects(save(), /未确认图片上传/)
+  assert.equal(calls.some((call) => call.includes('/gateway/draft')), false)
+  breakImage = false
+  breakRead = true
+  await assert.rejects(save(), /回读未通过/)
+  assert.deepEqual(ids, ['123'])
+  breakRead = false
+  stored.tags = [{ id: '19' }]
+  const saved = await save('123')
+  const draft = await adapter.draft('owner', saved.id)
+  assert.deepEqual(ids, ['123', '123'])
+  assert.equal(saved.fingerprint, segmentfaultDraftFingerprint(draft))
+  assert.ok(calls.includes('PUT /gateway/draft/123'))
+  assert.equal(calls.filter((call) => call === 'POST /gateway/draft').length, 1)
+  const publish = () => adapter.publish('owner', draft, sourceUrl, async () => { calls.push('persist publishing') })
+  const withoutTags = { ...draft, tags: [] }
+  const count = calls.length
+  const missingDefaults = await adapter.publish('owner', withoutTags, sourceUrl, async () => assert.fail('missing tags must prevent submission'))
+  assert.match(missingDefaults.rejected, /默认标签/)
+  assert.equal(calls.length, count)
+  const defaultTags = [{ id: '19', name: '已配置的默认标签' }]
+  assert.deepEqual(await adapter.publish('owner', withoutTags, sourceUrl, async () => { calls.push('persist publishing') }, defaultTags),
+    { id: '456', reviewing: true })
+  assert.deepEqual(await adapter.publish('owner', draft, sourceUrl, async () => { calls.push('persist publishing') }, [{ id: '20', name: '不覆盖草稿标签' }]),
+    { id: '456', reviewing: true })
+  blocked = true
+  assert.deepEqual(await publish(), { rejected: '请选择标签' })
+  blocked = false
+  interrupted = true
+  await assert.rejects(publish(), /connection lost/)
+  interrupted = false
+  assert.deepEqual(await publish(), { id: '456', reviewing: true })
+  assert.equal(await adapter.publication('owner', '456'), 'rejected')
+  publicVisible = true
+  assert.equal(await adapter.publication('owner', '456'), 'published')
+  assert.ok(blockingPublication([{ platform: 'segmentfault', state: 'publish-uncertain' }], 'segmentfault'))
+  const batch = await publishMissingPlatforms(() => ({ importState: 'ready', article,
+    runs: [{ platform: 'segmentfault', state: 'publish-uncertain', segmentfaultAudit: 'reviewing' }] }),
+  async () => assert.fail('reviewing article must not be submitted again'), ['segmentfault'])
+  assert.deepEqual(batch, [{ platform: 'segmentfault', state: 'reviewing' }])
+})
+
+test('saves SegmentFault default tags per account across restarts', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'article-relay-segmentfault-defaults-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const store = await TaskStore.open(root)
+  const alice = [{ id: '1040000000089436', name: 'javascript' }]
+  const bob = [{ id: '1040000000089899', name: '前端' }]
+  assert.deepEqual(await store.segmentfaultDefaults('alice'), [])
+  await store.saveSegmentfaultDefaults('alice', alice)
+  await store.saveSegmentfaultDefaults('bob', bob)
+  const reopened = await TaskStore.open(root)
+  assert.deepEqual(await reopened.segmentfaultDefaults('alice'), alice)
+  assert.deepEqual(await reopened.segmentfaultDefaults('bob'), bob)
+  assert.deepEqual(await reopened.segmentfaultDefaults('other'), [])
+})
+
+test('keeps the SegmentFault draft saved when leaving its editor without a submission', () => {
+  const saved = { id: 'sync', platform: 'segmentfault', draftId: '123', state: 'saved', segmentfaultFingerprint: 'fingerprint' }
+  assert.equal(finishSegmentfaultManual(saved), saved)
+  assert.equal(canOpenDraft(saved, [saved]), true)
+  const publishing = { ...saved, state: 'publishing' }
+  const rejected = finishSegmentfaultManual(publishing, undefined, true)
+  assert.equal(rejected.state, 'saved')
+  assert.equal(canOpenDraft(rejected, [rejected]), true)
+  const uncertain = finishSegmentfaultManual(publishing)
+  assert.equal(uncertain.state, 'publish-uncertain')
+  assert.equal(blockingPublication([uncertain], 'segmentfault'), uncertain)
+  const accepted = finishSegmentfaultManual(publishing, { id: '456', reviewing: true })
+  assert.equal(accepted.articleId, '456')
+  assert.equal(accepted.segmentfaultAudit, 'reviewing')
+  const oldHandoff = { ...uncertain, manualHandoff: true, error: '已打开思否草稿。提交后请返回工作区核对发布结果。' }
+  assert.equal(isLegacySegmentfaultDraftHandoff(oldHandoff), true)
+  assert.equal(isLegacySegmentfaultDraftHandoff({ ...oldHandoff, articleId: '456' }), false)
+  assert.equal(isLegacySegmentfaultDraftHandoff({ ...uncertain, manualHandoff: true }), false)
+  assert.equal(restoreSegmentfaultDraft(oldHandoff).state, 'saved')
 })
 
 test('checks the protected Douban account page and distinguishes login redirects from errors', async () => {
@@ -422,8 +591,8 @@ test('publishes only eligible platforms, keeps going after failures, and include
   const states = (outcomes) => outcomes.map(({ state }) => state)
 
   assert.equal(blockingPublication(task.runs, 'weibo'), published)
-  assert.deepEqual(states(await batch(() => ({ loginRequired: true }))), ['login-required', 'already-published', 'login-required', 'login-required', 'login-required', 'login-required'])
-  assert.deepEqual(attempts, ['zhihu', 'juejin', 'jianshu', 'douban', 'bilibili'])
+  assert.deepEqual(states(await batch(() => ({ loginRequired: true }))), ['login-required', 'already-published', 'login-required', 'login-required', 'login-required', 'login-required', 'login-required'])
+  assert.deepEqual(attempts, ['zhihu', 'juejin', 'jianshu', 'douban', 'bilibili', 'segmentfault'])
 
   task.runs = clearPublishedRun(task.runs, published)
   assert.deepEqual(task.runs, [zhihuFailure])
@@ -433,9 +602,9 @@ test('publishes only eligible platforms, keeps going after failures, and include
     if (platform === 'juejin') return { saved: true, publishNotice: '请补齐分类和标签。' }
     return { published: true }
   })
-  assert.deepEqual(states(retried), ['failed', 'published', 'saved', 'published', 'published', 'published'])
+  assert.deepEqual(states(retried), ['failed', 'published', 'saved', 'published', 'published', 'published', 'published'])
   assert.equal(retried[0].detail, '连接失败')
-  assert.deepEqual(attempts, ['zhihu', 'weibo', 'juejin', 'jianshu', 'douban', 'bilibili'])
+  assert.deepEqual(attempts, ['zhihu', 'weibo', 'juejin', 'jianshu', 'douban', 'bilibili', 'segmentfault'])
 
   task.runs = [{ ...zhihuFailure, state: 'publish-uncertain' }, published]
   attempts.length = 0
@@ -443,8 +612,9 @@ test('publishes only eligible platforms, keeps going after failures, and include
   task.runs.push({ platform: 'jianshu', state: 'publish-uncertain' })
   task.runs.push({ platform: 'douban', state: 'publish-uncertain' })
   task.runs.push({ platform: 'bilibili', state: 'publish-uncertain', bilibiliAudit: 'reviewing' })
+  task.runs.push({ platform: 'segmentfault', state: 'publish-uncertain', segmentfaultAudit: 'reviewing' })
   assert.deepEqual(states(await batch(() => assert.fail('unexpected publication'))),
-    ['needs-check', 'already-published', 'needs-check', 'needs-check', 'needs-check', 'reviewing'])
+    ['needs-check', 'already-published', 'needs-check', 'needs-check', 'needs-check', 'reviewing', 'reviewing'])
   assert.deepEqual(attempts, [])
 })
 
