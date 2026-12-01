@@ -15,7 +15,7 @@ export type ImportState = 'pending' | 'reading' | 'paused' | 'downloading' | 're
 export const platformNames = { zhihu: '知乎', weibo: '微博', juejin: '掘金', jianshu: '简书', douban: '豆瓣', bilibili: '哔哩哔哩', segmentfault: '思否', sspai: '少数派' } as const
 export type Platform = keyof typeof platformNames
 const allPlatforms = Object.keys(platformNames) as Platform[]
-const defaultPlatforms: readonly Platform[] = ['zhihu', 'weibo', 'juejin', 'douban']
+const defaultPlatforms = allPlatforms.filter((platform) => platform !== 'jianshu')
 
 function parseEnabledPlatforms(value: unknown): Platform[] {
   if (!Array.isArray(value) || !value.length) throw new Error('请至少选择一个发布平台。')

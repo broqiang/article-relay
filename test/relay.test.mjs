@@ -762,7 +762,8 @@ test('persists enabled platforms and includes only those platforms in batch publ
   const root = await mkdtemp(join(tmpdir(), 'article-relay-platforms-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const store = await TaskStore.open(root)
-  assert.deepEqual(await store.enabledPlatforms(), ['zhihu', 'weibo', 'juejin', 'douban'])
+  const defaultPlatforms = ['zhihu', 'weibo', 'juejin', 'douban', 'bilibili', 'segmentfault', 'sspai']
+  assert.deepEqual(await store.enabledPlatforms(), defaultPlatforms)
   assert.deepEqual(await store.saveEnabledPlatforms(['jianshu', 'weibo']), ['weibo', 'jianshu'])
   await assert.rejects(store.saveEnabledPlatforms([]), /至少选择一个/)
   await assert.rejects(store.saveEnabledPlatforms(['weibo', 'unknown']), /不支持/)
@@ -785,7 +786,7 @@ test('persists enabled platforms and includes only those platforms in batch publ
   await writeFile(settings, JSON.stringify(['jianshu', 'retired-platform']))
   assert.deepEqual(await reopened.enabledPlatforms(), ['jianshu'])
   await writeFile(settings, JSON.stringify(['retired-platform']))
-  assert.deepEqual(await reopened.enabledPlatforms(), ['zhihu', 'weibo', 'juejin', 'douban'])
+  assert.deepEqual(await reopened.enabledPlatforms(), defaultPlatforms)
 })
 
 test('checks the Juejin account and reuses only its own draft with the saved publishing fields', async () => {
