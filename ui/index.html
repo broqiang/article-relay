@@ -137,7 +137,7 @@
           <section class="defaults-settings-card" aria-labelledby="segmentfault-defaults-heading">
             <header class="accounts-panel-header">
               <div class="defaults-settings-identity">
-                <span class="platform-icon platform-icon-text" aria-hidden="true">思</span>
+                <img class="platform-icon" src="segmentfault.ico" alt="" width="32" height="32">
                 <div class="defaults-settings-title">
                   <h4 id="segmentfault-defaults-heading">思否默认标签</h4>
                   <span id="segmentfault-defaults-account" class="muted"></span>
@@ -148,12 +148,31 @@
             <div id="segmentfault-default-tags" class="juejin-tag-list" hidden></div>
             <p id="segmentfault-defaults-card-status" class="status" role="status"></p>
           </section>
+          <section class="defaults-settings-card" aria-labelledby="cto51-defaults-heading">
+            <header class="accounts-panel-header">
+              <div class="defaults-settings-identity">
+                <img class="platform-icon" src="51cto.png" alt="" width="32" height="32">
+                <div class="defaults-settings-title">
+                  <h4 id="cto51-defaults-heading">51CTO 发布默认值</h4>
+                  <span id="cto51-defaults-account" class="muted"></span>
+                </div>
+              </div>
+              <button id="open-cto51-defaults" type="button" class="secondary" aria-haspopup="dialog" hidden>编辑默认值</button>
+            </header>
+            <dl id="cto51-defaults-summary" class="defaults-settings-summary" hidden>
+              <dt>默认分类</dt>
+              <dd id="cto51-default-category"></dd>
+              <dt>默认标签</dt>
+              <dd id="cto51-default-tags" class="juejin-tag-list"></dd>
+            </dl>
+            <p id="cto51-defaults-card-status" class="status" role="status"></p>
+          </section>
         </section>
         <p id="system-settings-status" class="status" role="status"></p>
       </div>
     </section>
   </main>
-  <dialog id="platform-settings-dialog" aria-labelledby="platform-settings-dialog-heading">
+  <dialog id="platform-settings-dialog" class="settings-dialog" aria-labelledby="platform-settings-dialog-heading">
     <form class="settings-form" id="platform-settings-form">
       <h3 id="platform-settings-dialog-heading">发布平台设置</h3>
       <div class="settings-body">
@@ -170,14 +189,14 @@
       </footer>
     </form>
   </dialog>
-  <dialog id="juejin-defaults-dialog" aria-labelledby="juejin-defaults-dialog-heading">
+  <dialog id="juejin-defaults-dialog" class="settings-dialog" aria-labelledby="juejin-defaults-dialog-heading">
     <form id="juejin-defaults-form" class="settings-form">
       <h3 id="juejin-defaults-dialog-heading">掘金发布默认值</h3>
       <div class="settings-body">
         <p id="juejin-defaults-dialog-account" class="status"></p>
         <div class="juejin-defaults-field">
           <label for="juejin-category">默认分类</label>
-          <select id="juejin-category" required></select>
+          <select id="juejin-category" class="settings-select" required></select>
         </div>
         <div class="juejin-defaults-field">
           <label for="juejin-tag-query">默认标签</label>
@@ -186,7 +205,7 @@
             <input id="juejin-tag-query" type="search" placeholder="输入标签名称" maxlength="100">
             <button id="juejin-search-tags" type="button" class="secondary"><svg class="button-icon" aria-hidden="true"><use href="button-icons.svg#search"></use></svg>搜索</button>
           </div>
-          <div id="juejin-tag-results" class="juejin-tag-list" role="group" aria-label="标签搜索结果"></div>
+          <div id="juejin-tag-results" class="juejin-tag-list settings-tag-results" role="group" aria-label="标签搜索结果"></div>
         </div>
         <p id="juejin-defaults-status" class="status" role="status"></p>
       </div>
@@ -196,7 +215,7 @@
       </footer>
     </form>
   </dialog>
-  <dialog id="segmentfault-defaults-dialog" aria-labelledby="segmentfault-defaults-dialog-heading">
+  <dialog id="segmentfault-defaults-dialog" class="settings-dialog" aria-labelledby="segmentfault-defaults-dialog-heading">
     <form id="segmentfault-defaults-form" class="settings-form">
       <h3 id="segmentfault-defaults-dialog-heading">思否默认标签</h3>
       <div class="settings-body">
@@ -208,13 +227,41 @@
             <input id="segmentfault-tag-query" type="search" placeholder="输入标签名称" maxlength="100">
             <button id="segmentfault-search-tags" type="button" class="secondary"><svg class="button-icon" aria-hidden="true"><use href="button-icons.svg#search"></use></svg>搜索</button>
           </div>
-          <div id="segmentfault-tag-results" class="juejin-tag-list" role="group" aria-label="标签搜索结果"></div>
+          <div id="segmentfault-tag-results" class="juejin-tag-list settings-tag-results" role="group" aria-label="标签搜索结果"></div>
         </div>
         <p id="segmentfault-defaults-status" class="status" role="status"></p>
       </div>
       <footer class="settings-footer">
         <button id="segmentfault-close-defaults" type="button" class="quiet">取消</button>
         <button id="segmentfault-save-defaults" type="submit" class="primary">保存</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="cto51-defaults-dialog" class="settings-dialog" aria-labelledby="cto51-defaults-dialog-heading">
+    <form id="cto51-defaults-form" class="settings-form" novalidate>
+      <h3 id="cto51-defaults-dialog-heading">51CTO 发布默认值</h3>
+      <div class="settings-body">
+        <p id="cto51-defaults-dialog-account" class="status"></p>
+        <div class="juejin-defaults-field">
+          <label for="cto51-category">一级分类</label>
+          <select id="cto51-category" class="settings-select" required></select>
+        </div>
+        <div id="cto51-subcategory-field" class="juejin-defaults-field" hidden>
+          <label for="cto51-subcategory">二级分类</label>
+          <select id="cto51-subcategory" class="settings-select"></select>
+        </div>
+        <div class="juejin-defaults-field">
+          <label for="cto51-tags">默认标签</label>
+          <div class="juejin-tag-search">
+            <input id="cto51-tags" type="text" required aria-describedby="cto51-tag-hint" placeholder="输入标签名称">
+          </div>
+          <small id="cto51-tag-hint" class="muted">1 至 5 个标签，以逗号或分号分隔。</small>
+        </div>
+        <p id="cto51-defaults-status" class="status" role="status"></p>
+      </div>
+      <footer class="settings-footer">
+        <button id="cto51-close-defaults" type="button" class="quiet">取消</button>
+        <button id="cto51-save-defaults" type="submit" class="primary">保存</button>
       </footer>
     </form>
   </dialog>

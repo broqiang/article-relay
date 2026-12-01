@@ -7,15 +7,13 @@ const platforms = {
   jianshu: { name: '简书', icon: 'jianshu.ico', open: () => relay.openJianshu() },
   douban: { name: '豆瓣', icon: 'douban.ico', open: () => relay.openDouban() },
   bilibili: { name: '哔哩哔哩', icon: 'bilibili.ico', open: () => relay.openBilibili() },
-  segmentfault: { name: '思否', open: () => relay.openSegmentfault() },
-  sspai: { name: '少数派', open: () => relay.openSspai() },
+  segmentfault: { name: '思否', icon: 'segmentfault.ico', open: () => relay.openSegmentfault() },
+  sspai: { name: '少数派', icon: 'sspai.ico', open: () => relay.openSspai() },
+  '51cto': { name: '51CTO 博客', icon: '51cto.png', open: () => relay.openCto51() },
 }
 const platformEntries = Object.entries(platforms)
-const accountEntries = platformEntries
 let enabledPlatforms = []
 const enabledEntries = () => platformEntries.filter(([id]) => enabledPlatforms.includes(id))
-const hasAccount = (id) => id === 'douban' || id === 'bilibili' || id === 'segmentfault' || id === 'sspai' || enabledPlatforms.includes(id)
-const availableAccounts = () => accountEntries.filter(([id]) => hasAccount(id))
 const importLabels = {
   pending: '待导入', reading: '读取中', paused: '待继续', downloading: '下载图片中', ready: '已导入', failed: '导入失败',
 }
@@ -26,7 +24,7 @@ const runLabels = {
 const auditLabels = { reviewing: '已提交 · 审核中', rejected: '审核未通过' }
 const accountLabels = { checking: '正在检查登录状态…', signedIn: '已登录', signedOut: '未登录', unknown: '登录状态待确认' }
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
-const accounts = Object.fromEntries(accountEntries.map(([id]) => [id, { state: 'checking' }]))
+const accounts = Object.fromEntries(platformEntries.map(([id]) => [id, { state: 'checking' }]))
 let tasks = []
 let selectedId
 let busy = false
@@ -41,6 +39,8 @@ let juejinDefaults
 let juejinSettings
 let segmentfaultDefaults
 let segmentfaultSettings
+let cto51Defaults
+let cto51Settings
 
 function renderMessage() {
   const target = browserLabel ? 'browser-status' : {
@@ -75,6 +75,7 @@ function renderScreen() {
     screen === 'system-settings' && settingsReturnScreen === 'import' ? '返回导入文章' : '返回工作区'
   if ((screen !== 'system-settings' || browserLabel) && juejinSettings) closeJuejinDefaults()
   if ((screen !== 'system-settings' || browserLabel) && segmentfaultSettings) closeSegmentfaultDefaults()
+  if ((screen !== 'system-settings' || browserLabel) && cto51Settings) closeCto51Defaults()
   if (managing) byId('open-accounts').setAttribute('aria-current', 'page')
   else byId('open-accounts').removeAttribute('aria-current')
   if (screen === 'import') byId('open-import').setAttribute('aria-current', 'page')
@@ -123,7 +124,7 @@ function platformRun(runs) {
 }
 
 function runAudit(run) {
-  return run?.juejinAudit ?? run?.doubanAudit ?? run?.bilibiliAudit ?? run?.segmentfaultAudit ?? run?.sspaiAudit
+  return run?.juejinAudit ?? run?.doubanAudit ?? run?.bilibiliAudit ?? run?.segmentfaultAudit ?? run?.sspaiAudit ?? run?.cto51Audit
 }
 
 function runLabel(run) {
@@ -152,7 +153,7 @@ function taskStatus(task) {
     failures && `${failures} 个平台发布失败`,
   ].filter(Boolean)
   const status = failures || audited.some((run) => runAudit(run) === 'rejected') ? 'failed' :
-    published > 0 && published === enabledPlatforms.length ? 'published' : 'in-progress'
+    published > 0 && published === current.length ? 'published' : 'in-progress'
   return element('span', parts.join(' · ') || '待发布', `task-status ${status}`)
 }
 
@@ -165,6 +166,7 @@ function renderControls(task) {
   byId('check-all-accounts').disabled = busy
   renderJuejinDefaultsCard()
   renderSegmentfaultDefaultsCard()
+  renderCto51DefaultsCard()
   const ready = task?.importState === 'ready'
   const canPublish = ready && enabledPlatforms.some((id) => {
     const run = platformRun(task.runs.filter((item) => item.platform === id))
@@ -206,7 +208,7 @@ function renderPlatformSettingsSummary() {
 }
 
 function renderAccounts() {
-  const entries = availableAccounts()
+  const entries = enabledEntries()
   const states = entries.map(([id]) => accounts[id])
   const signedIn = states.filter(({ state }) => state === 'signedIn').length
   const checking = states.some(({ state }) => state === 'checking')
@@ -265,6 +267,16 @@ function publicationActions(task, id, run, canClearLocalHistory = false, current
   if (id === 'sspai' && run?.state === 'publish-uncertain') {
     actions.append(button('document', '打开少数派文章管理', 'secondary',
       () => void runAction(() => relay.openSspaiResult(task.id, run.id))))
+  }
+  if (id === '51cto' && run?.state === 'publish-uncertain') {
+    actions.append(button('document', '打开 51CTO 文章管理', 'secondary',
+      () => void runAction(() => relay.openCto51Result(task.id, run.id))))
+    if (run.draftId && run.cto51Audit !== 'rejected') {
+      actions.append(button('check', '标记审核未通过', 'quiet', () => void runAction(async () => {
+        if (!window.confirm('确认这篇 51CTO 文章审核未通过，并将结果记录到本地？')) return
+        message(await relay.markCto51Rejected(task.id, run.id))
+      })))
+    }
   }
   if (run?.state === 'publish-uncertain' && run.platform === 'zhihu' && run.draftId) {
     actions.append(button('check', '标记已发布', 'quiet', () => void runAction(async () => {
@@ -360,7 +372,7 @@ function publicationLinks(task, id, run) {
       await showPublishResult(await relay.openSspaiArticle(task.id, run.id), id)
     } else if (id === 'zhihu') {
       await showPublishResult(await relay.openZhihuArticle(task.id, run.id), id)
-    } else if (id === 'jianshu' || id === 'douban' || id === 'bilibili' || id === 'segmentfault' || id === 'sspai') {
+    } else if (id === 'jianshu' || id === 'douban' || id === 'bilibili' || id === 'segmentfault' || id === 'sspai' || id === '51cto') {
       await showPublishResult(await relay.showArticle(task.id, run.id), id)
     } else {
       await (id === 'weibo' ? relay.openWeiboResult(task.id, run.id) : relay.openJuejinResult(task.id, run.id))
@@ -439,8 +451,10 @@ function renderPlatforms(task) {
     details.append(header, publicationLinks(task, id, current))
 
     const audit = runAudit(current)
-    const needsAttention = audit === 'reviewing' || (id === 'bilibili' && audit !== 'rejected' &&
-      (state === 'saved' || state === 'publish-uncertain'))
+    const needsAttention = audit === 'reviewing' || (audit !== 'rejected' && (
+      (id === 'bilibili' && (state === 'saved' || state === 'publish-uncertain')) ||
+      (id === '51cto' && state === 'publish-uncertain')
+    ))
     if (current?.error && state !== 'published') details.append(element('p', current.error,
       `platform-note ${needsAttention ? 'muted' : 'run-error'}`))
     if (id === 'juejin' && state === 'publish-uncertain' && current.draftId && !current.draftMissing) {
@@ -556,11 +570,11 @@ async function checkAccount(id) {
     const status = await relay.checkAccount(id)
     if (id === 'weibo' && confirmation !== confirmedWeiboAccount) return Boolean(confirmedWeiboAccount.name)
     const signedIn = status.signedIn ?? Boolean(status.name)
-    if (hasAccount(id) && accounts[id] === previous) setAccount(id, signedIn ? 'signedIn' : 'signedOut', status.name)
+    if (enabledPlatforms.includes(id) && accounts[id] === previous) setAccount(id, signedIn ? 'signedIn' : 'signedOut', status.name)
     return signedIn
   } catch (error) {
     if (id === 'weibo' && confirmation !== confirmedWeiboAccount) return Boolean(confirmedWeiboAccount.name)
-    if (hasAccount(id) && accounts[id] === previous) setAccount(id, 'unknown')
+    if (enabledPlatforms.includes(id) && accounts[id] === previous) setAccount(id, 'unknown')
     throw error
   }
 }
@@ -621,6 +635,82 @@ async function loadJuejinDefaults() {
 function closeJuejinDefaults() {
   juejinSettings = undefined
   byId('juejin-defaults-dialog').close()
+}
+
+function renderCto51DefaultsCard() {
+  const enabled = enabledPlatforms.includes('51cto')
+  const loaded = enabled && cto51Defaults
+  const edit = byId('open-cto51-defaults')
+  edit.hidden = !enabled
+  edit.disabled = busy
+  byId('cto51-defaults-summary').hidden = !loaded
+  byId('cto51-defaults-account').textContent = loaded ? loaded.account.name : ''
+  if (!loaded) return
+  const { categories, defaults } = loaded
+  const category = categories.find(({ id }) => id === defaults?.categoryId)
+  const subcategory = category?.children.find(({ id }) => id === defaults?.subcategoryId)
+  const categoryLabel = category && (!category.children.length || subcategory) ?
+    [category.name, subcategory?.name].filter(Boolean).join(' → ') : ''
+  byId('cto51-default-category').textContent = defaults ? categoryLabel || '请重新选择' : '未设置'
+  const tags = byId('cto51-default-tags')
+  if (defaults) tags.replaceChildren(...defaults.tags.map((tag) => element('span', tag, 'juejin-summary-tag')))
+  else tags.textContent = '未设置'
+}
+
+async function loadCto51Defaults() {
+  const status = byId('cto51-defaults-card-status')
+  status.classList.remove('error')
+  if (!enabledPlatforms.includes('51cto')) {
+    cto51Defaults = undefined
+    status.textContent = '请先在上方启用 51CTO 博客并保存。'
+  } else {
+    status.textContent = '正在读取 51CTO 发布默认值…'
+    try {
+      cto51Defaults = await relay.getCto51Defaults()
+      status.textContent = ''
+    } catch (error) {
+      cto51Defaults = undefined
+      status.textContent = errorText(error)
+      status.classList.add('error')
+    }
+  }
+  renderCto51DefaultsCard()
+}
+
+function closeCto51Defaults() {
+  cto51Settings = undefined
+  byId('cto51-defaults-dialog').close()
+}
+
+function cto51DefaultValues() {
+  const categoryId = byId('cto51-category').value
+  const subcategoryId = byId('cto51-subcategory').value || undefined
+  const tags = [...new Set(byId('cto51-tags').value.split(/[,，;；]/).map((tag) => tag.trim()).filter(Boolean))]
+  return { categoryId, subcategoryId, tags }
+}
+
+function renderCto51DefaultsForm() {
+  const { categoryId, subcategoryId, tags } = cto51DefaultValues()
+  const saving = cto51Settings.saving
+  const subcategory = byId('cto51-subcategory')
+  byId('cto51-category').disabled = saving
+  subcategory.disabled = saving || !subcategory.required
+  byId('cto51-tags').disabled = saving
+  byId('cto51-close-defaults').disabled = saving
+  byId('cto51-save-defaults').disabled = saving || !categoryId || (subcategory.required && !subcategoryId) ||
+    !tags.length || tags.length > 5
+  byId('cto51-tag-hint').textContent = `已输入 ${tags.length} 个标签，最多 5 个，以逗号或分号分隔。`
+  byId('cto51-tag-hint').classList.toggle('error', tags.length > 5)
+}
+
+function selectCto51Subcategory(selected = '') {
+  const options = cto51Settings.categories.find(({ id }) => id === byId('cto51-category').value)?.children ?? []
+  const select = byId('cto51-subcategory')
+  select.replaceChildren(new Option('请选择二级分类', ''), ...options.map(({ id, name }) => new Option(name, id)))
+  select.value = options.some(({ id }) => id === selected) ? selected : ''
+  select.required = options.length > 0
+  byId('cto51-subcategory-field').hidden = !select.required
+  renderCto51DefaultsForm()
 }
 
 function renderTagChoices(platform, settings, refresh, full) {
@@ -820,7 +910,7 @@ byId('open-accounts').addEventListener('click', () => void runAction(async () =>
 }))
 byId('check-all-accounts').addEventListener('click', () => void runAction(async () => {
   message('正在检查列表中的平台登录状态…')
-  const ids = availableAccounts().map(([id]) => id)
+  const ids = enabledEntries().map(([id]) => id)
   for (const id of ids) accounts[id] = { ...accounts[id], state: 'checking' }
   renderAccounts()
   renderControls(selectedTask())
@@ -869,11 +959,65 @@ byId('back').addEventListener('click', () => void runAction(async () => {
     else screen = 'article'
     return
   }
-  const loginPlatform = availableAccounts().find(([, platform]) => browserLabel === `${platform.name}账号`)?.[0]
+  const loginPlatform = enabledEntries().find(([, platform]) => browserLabel === `${platform.name}账号`)?.[0]
   await relay.hideBrowser(true)
   if (loginPlatform) void checkAccount(loginPlatform).catch(() => {})
 }))
 if (relay) {
+  const cto51Dialog = byId('cto51-defaults-dialog')
+  const openCto51Defaults = byId('open-cto51-defaults')
+  const cto51Status = byId('cto51-defaults-status')
+  openCto51Defaults.addEventListener('click', async () => {
+    if (busy) return
+    await runAction(loadCto51Defaults)
+    if (!cto51Defaults || screen !== 'system-settings' || browserLabel) return
+    const { account, categories, defaults } = cto51Defaults
+    cto51Settings = { account, categories, saving: false }
+    const select = byId('cto51-category')
+    select.replaceChildren(new Option('请选择一级分类', ''), ...categories.map(({ id, name }) => new Option(name, id)))
+    select.value = defaults?.categoryId ?? ''
+    byId('cto51-tags').value = defaults?.tags.join('，') ?? ''
+    byId('cto51-defaults-dialog-account').textContent = account.name
+    cto51Status.textContent = ''
+    cto51Status.classList.remove('error')
+    selectCto51Subcategory(defaults?.subcategoryId)
+    cto51Dialog.showModal()
+    select.focus()
+  })
+  byId('cto51-close-defaults').addEventListener('click', closeCto51Defaults)
+  cto51Dialog.addEventListener('cancel', (event) => {
+    event.preventDefault()
+    if (!cto51Settings?.saving) closeCto51Defaults()
+  })
+  cto51Dialog.addEventListener('close', () => openCto51Defaults.focus())
+  byId('cto51-category').addEventListener('change', () => selectCto51Subcategory())
+  byId('cto51-subcategory').addEventListener('change', renderCto51DefaultsForm)
+  byId('cto51-tags').addEventListener('input', renderCto51DefaultsForm)
+  byId('cto51-defaults-form').addEventListener('submit', async (event) => {
+    event.preventDefault()
+    const settings = cto51Settings
+    if (!settings || byId('cto51-save-defaults').disabled) return
+    const values = cto51DefaultValues()
+    settings.saving = true
+    renderCto51DefaultsForm()
+    cto51Status.textContent = '正在保存 51CTO 发布默认值…'
+    cto51Status.classList.remove('error')
+    try {
+      const defaults = await relay.saveCto51Defaults(settings.account.id, values)
+      if (settings !== cto51Settings) return
+      cto51Defaults = { ...cto51Defaults, defaults }
+      renderCto51DefaultsCard()
+      byId('cto51-defaults-card-status').textContent = '51CTO 发布默认值已保存。'
+      closeCto51Defaults()
+    } catch (error) {
+      if (settings !== cto51Settings) return
+      settings.saving = false
+      cto51Status.textContent = errorText(error)
+      cto51Status.classList.add('error')
+      renderCto51DefaultsForm()
+    }
+  })
+
   byId('open-juejin-defaults').addEventListener('click', async () => {
     if (busy) return
     await runAction(loadJuejinDefaults)
@@ -1032,13 +1176,15 @@ if (relay) {
       renderPlatformSettingsSummary()
       juejinDefaults = undefined
       segmentfaultDefaults = undefined
+      cto51Defaults = undefined
       renderJuejinDefaultsCard()
       renderSegmentfaultDefaultsCard()
+      renderCto51DefaultsCard()
       message('')
       renderScreen()
       byId('system-settings-workspace').scrollTop = 0
       byId('workspace-heading').focus()
-      await Promise.all([loadJuejinDefaults(), loadSegmentfaultDefaults()])
+      await Promise.all([loadJuejinDefaults(), loadSegmentfaultDefaults(), loadCto51Defaults()])
     } else {
       settings.hidePopover()
     }
@@ -1078,6 +1224,7 @@ if (relay) {
         for (const id of newlyEnabled) void checkAccount(id).catch(() => {})
         if (previous.includes('juejin') !== enabledPlatforms.includes('juejin')) await loadJuejinDefaults()
         if (previous.includes('segmentfault') !== enabledPlatforms.includes('segmentfault')) await loadSegmentfaultDefaults()
+        if (previous.includes('51cto') !== enabledPlatforms.includes('51cto')) await loadCto51Defaults()
       } catch (error) {
         savingPlatforms = false
         renderPlatformSelection()
@@ -1120,7 +1267,7 @@ if (relay) {
     const [configuredPlatforms, items] = await Promise.all([relay.getEnabledPlatforms(), relay.listTasks()])
     enabledPlatforms = configuredPlatforms
     updateTasks(items)
-    for (const [id] of availableAccounts()) void checkAccount(id).catch(() => {})
+    for (const [id] of enabledEntries()) void checkAccount(id).catch(() => {})
   })
   void relay.getVersion().then((version) => {
     byId('app-version').textContent = `v${version}`
@@ -1131,7 +1278,7 @@ if (relay) {
   }).catch(() => {})
 } else {
   busy = true
-  for (const [id] of accountEntries) accounts[id] = { state: 'unknown' }
+  for (const [id] of platformEntries) accounts[id] = { state: 'unknown' }
   message('应用连接未能启动，请关闭并重新打开应用。', true)
   render()
 }

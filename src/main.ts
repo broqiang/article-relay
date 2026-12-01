@@ -1,5 +1,6 @@
 import { app, BrowserWindow, ipcMain, net, protocol, session, shell, type Session, WebContentsView } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -7,6 +8,8 @@ import { Bilibili, bilibiliArticleUrl, bilibiliContent, bilibiliCreator, bilibil
   bilibiliEditorTimeout, bilibiliHome, bilibiliLoginUrl, bilibiliManagement, bilibiliQuotaNotice, bilibiliSubmissionRejected, isBilibiliLoginCallback,
   watchBilibiliSubmission, type BilibiliSubmission } from './bilibili.js'
 import { chromiumUserAgent, publicationUrlStatus } from './browser.js'
+import { Cto51, checkCto51Account, cto51ArticleUrl, cto51DraftUrl, cto51EditorUrl, cto51Fingerprint, cto51LoginOrigin,
+  cto51ManagementUrl, cto51Origin, parseCto51Defaults, watchCto51Submission, type Cto51Submission } from './cto51.js'
 import { checkDoubanAccount, Douban, doubanAccountUrl, doubanArticleUrl, doubanContentScript, doubanDraftFingerprint, doubanDraftUrl, doubanPublishedEvidenceScript, doubanPublishEndpoint } from './douban.js'
 import { Jianshu, jianshuArticleUrl, jianshuDraftUrl, jianshuHome, jianshuLoginUrl, sameJianshuRichText } from './jianshu.js'
 import { monitorJuejinAudits } from './juejin-audit.js'
@@ -21,7 +24,8 @@ import { parseSegmentfaultTags, readSegmentfaultEditorDraft, searchSegmentfaultT
 import { Sspai, sspaiAccountUrl, sspaiArticleUrl, sspaiBodyEvidence, sspaiDraftUrl, sspaiManagementUrl, sspaiManualSubmission,
   sspaiOrigin, sspaiSessionCookie, sspaiUpdateUrl, sspaiWeChatCallback } from './sspai.js'
 import { blockingPublication, canCheckJuejinAudit, canOpenDraft, clearPublishedRun, errorMessage, finishSegmentfaultManual,
-  isLegacySegmentfaultDraftHandoff, platformNames, publishMissingPlatforms, restoreSegmentfaultDraft, TaskStore, type Platform, type SyncRun, type Task } from './tasks.js'
+  isLegacySegmentfaultDraftHandoff, platformNames, publishMissingPlatforms, restoreSegmentfaultDraft, TaskStore,
+  type Platform, type SyncRun, type Task } from './tasks.js'
 import { inspectWeChatScript, wechatArticleUrl, type PageResult } from './wechat.js'
 import { Weibo, findWeiboPublishedUrl, isWeiboSsoCallback, weiboArticleUrl, weiboDraftUrl, weiboEditor, weiboHistoryUrl, weiboHome, type WeiboAccount } from './weibo.js'
 import { checkWeiboArticle, publishWeiboDraft } from './weibo-publish.js'
@@ -49,6 +53,9 @@ const workspaceAssets = new Map([
   ['/jianshu.ico', 'image/vnd.microsoft.icon'],
   ['/douban.ico', 'image/vnd.microsoft.icon'],
   ['/bilibili.ico', 'image/vnd.microsoft.icon'],
+  ['/segmentfault.ico', 'image/vnd.microsoft.icon'],
+  ['/sspai.ico', 'image/vnd.microsoft.icon'],
+  ['/51cto.png', 'image/png'],
 ])
 
 async function hasUpdate(currentVersion: string): Promise<boolean> {
@@ -174,6 +181,12 @@ async function createWindow(): Promise<void> {
   const zhihuSession = session.fromPartition('persist:zhihu')
   const zhihuView = siteView(zhihuSession, zhihuOrigins, false)
   const zhihu = new Zhihu((url, init) => zhihuSession.fetch(url, init))
+  const cto51Session = session.fromPartition('persist:51cto')
+  const cto51View = siteView(cto51Session, [cto51Origin, cto51LoginOrigin])
+  const cto51EditorView = siteView(cto51Session, [cto51Origin], false)
+  const cto51PublicSession = session.fromPartition('51cto-public')
+  const cto51 = new Cto51((url, init) => cto51Session.fetch(url, init), (url, init) => cto51PublicSession.fetch(url, init),
+    () => checkCto51Account(cto51Session, (options) => net.request(options)))
   const sspaiSession = session.fromPartition('persist:sspai')
   const sspaiView = siteView(sspaiSession, [sspaiOrigin, 'https://open.weixin.qq.com', 'https://api.weibo.com'], true,
     (url) => `${url.origin}${url.pathname}` === sspaiWeChatCallback)
@@ -230,11 +243,31 @@ async function createWindow(): Promise<void> {
         new URL(details.url).pathname === '/content_api/v1/article/publish') observeJuejinDispatch?.()
     callback({})
   })
-  const publicationSites = { zhihu, weibo, juejin, jianshu, douban, bilibili, segmentfault, sspai }
-  const publicationSessions = { zhihu: zhihuSession, weibo: weiboSession, juejin: juejinSession, jianshu: jianshuSession, douban: doubanSession, bilibili: bilibiliSession, segmentfault: segmentfaultSession, sspai: sspaiSession }
-  const publicationViews = { zhihu: zhihuView, weibo: weiboView, juejin: juejinView, jianshu: jianshuView, douban: doubanView, bilibili: bilibiliEditorView, segmentfault: segmentfaultView, sspai: sspaiEditorView }
+  const publicationSites = { zhihu, weibo, juejin, jianshu, douban, bilibili, segmentfault, sspai, '51cto': cto51 }
+  const publicationSessions = { zhihu: zhihuSession, weibo: weiboSession, juejin: juejinSession, jianshu: jianshuSession, douban: doubanSession, bilibili: bilibiliSession, segmentfault: segmentfaultSession, sspai: sspaiSession, '51cto': cto51Session }
+  const publicationViews = { zhihu: zhihuView, weibo: weiboView, juejin: juejinView, jianshu: jianshuView, douban: doubanView, bilibili: bilibiliEditorView, segmentfault: segmentfaultView, sspai: sspaiEditorView, '51cto': cto51EditorView }
   let activeView: WebContentsView | undefined
   let activeDraft: { taskId: string; runId: string } | undefined
+  type Cto51Handoff = { runId: string; draftId: string; close: () => void; reply?: Cto51Submission }
+  let cto51Manual: Cto51Handoff | undefined
+  cto51Session.webRequest.onBeforeRequest({ urls: [cto51EditorUrl] }, (details, callback) => {
+    if (details.webContentsId !== cto51EditorView.webContents.id || details.method !== 'POST') return callback({})
+    const draft = activeDraft
+    const handoff = cto51Manual
+    const form = new URLSearchParams(Buffer.concat((details.uploadData ?? []).flatMap(({ bytes }) => bytes ? [bytes] : [])).toString())
+    if (!draft || !handoff || draft.runId !== handoff.runId || form.get('did') !== handoff.draftId ||
+        cto51EditorView.webContents.getURL() !== cto51DraftUrl(handoff.draftId)) return callback({ cancel: true })
+    void serial(async () => {
+      const run = tasks.get(draft.taskId).runs.find(({ id }) => id === draft.runId)
+      const title = form.get('title')?.trim()
+      const content = form.get('content')
+      if (run?.platform !== '51cto' || run.state !== 'saved' || (await cto51.account())?.id !== run.owner ||
+          !title || !content?.trim()) return false
+      await writeRun(draft.taskId, { ...run, state: 'publishing', error: undefined, finishedAt: undefined,
+        articleTitle: title, cto51Fingerprint: cto51Fingerprint(title, content) })
+      return true
+    }).then((allowed) => callback({ cancel: !allowed }), () => callback({ cancel: true }))
+  })
   let sspaiManual: { taskId: string; runId: string; draftId: string; requestId?: number } | undefined
   const sspaiSubmissionFilter = { urls: [sspaiUpdateUrl] }
   sspaiSession.webRequest.onBeforeRequest({ urls: [`${sspaiWeChatCallback}*`, sspaiUpdateUrl] }, (details, callback) => {
@@ -662,6 +695,20 @@ async function createWindow(): Promise<void> {
 
   async function refreshPublication(taskId: string, run: SyncRun & { draftId: string }, manual: boolean) {
     assertPlatformEnabled(run.platform)
+    if (run.platform === '51cto') {
+      const checked = await cto51.publication(run.owner, run.draftId, run.articleTitle ?? '', run.articleId, run.finishedAt).catch(() => undefined)
+      if (checked && 'url' in checked && checked.url) return recordPublished(taskId, { ...run, cto51Audit: undefined }, checked.url)
+      const audit = checked?.audit ?? run.cto51Audit
+      const articleId = checked?.articleId ?? run.articleId
+      const rejection = checked?.reason ? `51CTO 文章审核未通过，原因：${checked.reason}。` :
+        run.cto51Audit === 'rejected' && !checked ? run.error : undefined
+      const notice = audit === 'reviewing' ? '51CTO 已收稿，正在审核。' : audit === 'rejected' ?
+        rejection ?? '51CTO 文章审核未通过，请到文章管理查看原因。' : '51CTO 发布结果待核对，请在文章管理中查看。'
+      if (audit !== run.cto51Audit || articleId !== run.articleId || notice !== run.error) {
+        await writeRun(taskId, { ...run, articleId, cto51Audit: audit, error: notice })
+      }
+      return { checkNotice: notice, reviewing: audit === 'reviewing' }
+    }
     if (run.platform === 'sspai') {
       const checked = await sspai.publication(run.owner, run.draftId, run.sspaiOwnerSlug).catch(() => 'unknown')
       if (checked === 'published') {
@@ -794,6 +841,7 @@ async function createWindow(): Promise<void> {
     if (run.platform === 'bilibili') url = bilibiliArticleUrl(run.publishedUrl)
     if (run.platform === 'segmentfault' && run.articleId) url = segmentfaultArticleUrl(run.articleId)
     if (run.platform === 'sspai') url = sspaiArticleUrl(run.draftId)
+    if (run.platform === '51cto') url = cto51ArticleUrl(run.publishedUrl, run.articleId)
     if (run.platform === 'jianshu') url = jianshuArticleUrl(run.publishedUrl ?? '')
     if (run.platform === 'weibo') url = weiboArticleUrl(run.publishedUrl ?? '') || (await checkWeiboHistory(run))?.url
     if (run.platform === 'zhihu') url = articleUrl(run.draftId)
@@ -808,8 +856,10 @@ async function createWindow(): Promise<void> {
       await bilibili.publicPost(run.owner, new URL(url).pathname.split('/').pop()!)) : undefined
     const segmentfaultStatus = run.platform === 'segmentfault' && run.articleId ? await segmentfault.publication(run.owner, run.articleId) : undefined
     const sspaiStatus = run.platform === 'sspai' ? await sspai.publicStatus(run.draftId, run.sspaiOwnerSlug) : undefined
+    const cto51Status = run.platform === '51cto' ? await cto51.publicStatus(url) : undefined
     const missing = run.platform === 'segmentfault' ? segmentfaultStatus === 'missing' : run.platform === 'bilibili' ? bilibiliStatus === 'missing' :
       run.platform === 'sspai' ? sspaiStatus === 'missing' && await sspai.articleRemoved(run.owner, run.draftId) :
+      run.platform === '51cto' ? cto51Status === 'missing' :
       run.platform === 'juejin' ? await juejin.articleMissing(juejinArticleId(url)!) :
       await publicationUrlStatus((address, init) => siteSession.fetch(address, init), url) === 'missing'
     if (!missing) {
@@ -820,6 +870,7 @@ async function createWindow(): Promise<void> {
           : run.platform === 'bilibili' ? bilibiliStatus === 'published'
           : run.platform === 'segmentfault' ? segmentfaultStatus === 'published'
           : run.platform === 'sspai' ? sspaiStatus === 'published'
+          : run.platform === '51cto' ? cto51Status === 'published'
           : run.platform === 'douban' ? await douban.publicArticle(url, run.owner)
           : run.platform === 'jianshu'
             ? (await jianshu.publication(run.owner, jianshuDraft(run)).catch(() => undefined))?.url === url
@@ -996,8 +1047,37 @@ async function createWindow(): Promise<void> {
     return { publishNotice: checked.checkNotice, reviewing: 'reviewing' in checked && checked.reviewing }
   }
 
+  async function finishCto51Submission(taskId: string, run: SyncRun & { draftId: string }, reply?: Cto51Submission) {
+    const finishedAt = new Date().toISOString()
+    if (reply && 'rejected' in reply) {
+      const notice = `51CTO 草稿已保存。${reply.rejected}可打开草稿继续处理。`
+      await writeRun(taskId, { ...run, state: 'saved', finishedAt, error: notice })
+      return { saved: true, publishNotice: notice }
+    }
+    const notice = '51CTO 发布结果待核对，请在文章管理中查看。'
+    const submitted = { ...run, state: 'publish-uncertain' as const, articleId: reply?.id ?? run.articleId, finishedAt, error: notice }
+    await writeRun(taskId, submitted)
+    const checked = await refreshPublication(taskId, submitted, false)
+    if ('published' in checked) return checked
+    return { publishNotice: checked.checkNotice, reviewing: checked.reviewing }
+  }
+
   async function publishSaved(taskId: string, run: SyncRun & { draftId: string }, defaults?: JuejinDefaults) {
     assertCanPublish(tasks.get(taskId), run.platform)
+    if (run.platform === '51cto') {
+      let dispatched = false
+      const configured = await tasks.cto51Defaults(run.owner)
+      const reply = await cto51.submit(run.owner, run.draftId, run.cto51Fingerprint, async () => {
+        await writeRun(taskId, { ...run, state: 'publishing', finishedAt: undefined, error: undefined })
+        dispatched = true
+        progress(taskId, '正在提交 51CTO 文章…')
+        show()
+      }, configured).catch((error) => {
+        if (!dispatched) throw error
+        return undefined
+      })
+      return finishCto51Submission(taskId, run, reply)
+    }
     if (run.platform === 'sspai') {
       let dispatched = false
       const result = await sspai.submit(run.owner, run.draftId, run.articleTitle ?? '', run.sspaiFingerprint, sspaiEvidence, async () => {
@@ -1186,7 +1266,14 @@ async function createWindow(): Promise<void> {
         await writeRun(task.id, run, missingId)
         if (missingId) progress(task.id, `原草稿已失效，正在新建${name}草稿…`)
       }
-      if (platform === 'sspai') {
+      if (platform === '51cto') {
+        progress(task.id, '正在同步 51CTO 博客草稿…')
+        const draft = await cto51.saveDraft(account.id, article, existing, saveProgress, readImage, uploading,
+          async (html, images) => (await window.webContents.executeJavaScript(
+            `(${juejinMarkdown.toString()})(${JSON.stringify(html)}, ${JSON.stringify(images)})`)).markdown)
+        draftId = draft.id
+        run = { ...run, cto51Fingerprint: draft.fingerprint, articleTitle: article.title.trim() }
+      } else if (platform === 'sspai') {
         progress(task.id, '正在同步少数派草稿…')
         const draft = await sspai.saveDraft(account.id, article, existing, saveProgress, readImage, uploading, sspaiEvidence)
         draftId = draft.id
@@ -1267,6 +1354,14 @@ async function createWindow(): Promise<void> {
     if (!account) throw new Error('请先在应用内登录掘金。')
     if (owner !== undefined && account.id !== owner) throw new Error('掘金账号已切换，请重新打开发布默认值。')
     return account
+  }
+
+  async function cto51SettingsAccount(owner?: string) {
+    assertPlatformEnabled('51cto')
+    const account = await cto51.account()
+    if (!account) throw new Error('请先在应用内登录 51CTO 博客。')
+    if (owner !== undefined && owner !== account.id) throw new Error('51CTO 账号已切换，请重新打开发布默认值。')
+    return { id: account.id, name: account.name }
   }
 
   async function segmentfaultSettingsAccount(owner?: string) {
@@ -1388,6 +1483,14 @@ async function createWindow(): Promise<void> {
         if ((error as NodeJS.ErrnoException).code !== 'ERR_ABORTED') throw error
       }
     },
+    'relay:open-51cto': async () => {
+      show(cto51View, '51CTO 博客账号')
+      try {
+        await cto51View.webContents.loadURL(cto51EditorUrl)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ERR_ABORTED') throw error
+      }
+    },
     'relay:account': async ({ platform }: { platform?: Platform } = {}) => {
       if (platform === 'sspai') {
         const account = await sspai.account()
@@ -1425,6 +1528,24 @@ async function createWindow(): Promise<void> {
       await juejinSettingsAccount(account.id)
       await tasks.saveJuejinDefaults(account.id, validated)
       return validated
+    }),
+    'relay:51cto-defaults': async () => {
+      const account = await cto51SettingsAccount()
+      const [categories, defaults] = await Promise.all([cto51.categories(), tasks.cto51Defaults(account.id)])
+      return { account, categories, defaults }
+    },
+    'relay:save-51cto-defaults': (action?: Action) => serial(async () => {
+      const defaults = parseCto51Defaults(action?.defaults)
+      if (!action?.owner || !defaults) throw new Error('请选择 51CTO 分类并输入 1 至 5 个有效标签。')
+      const account = await cto51SettingsAccount(action.owner)
+      const category = (await cto51.categories()).find(({ id }) => id === defaults.categoryId)
+      if (!category || (category.children.length
+        ? !category.children.some(({ id }) => id === defaults.subcategoryId) : defaults.subcategoryId !== undefined)) {
+        throw new Error('请选择有效的 51CTO 一级和二级分类。')
+      }
+      await cto51SettingsAccount(account.id)
+      await tasks.saveCto51Defaults(account.id, defaults)
+      return defaults
     }),
     'relay:segmentfault-defaults': async () => {
       const account = await segmentfaultSettingsAccount()
@@ -1480,6 +1601,18 @@ async function createWindow(): Promise<void> {
     }),
     'relay:hide-browser': async (action?: Action) => {
       const draft = action?.returnFromDraft ? activeDraft : undefined
+      const cto51Handoff = activeView === cto51EditorView ? cto51Manual : undefined
+      if (cto51Handoff) {
+        const handoffDraft = activeDraft
+        await serial(async () => {
+          cto51Handoff.close()
+          cto51Manual = undefined
+          const run = handoffDraft && tasks.get(handoffDraft.taskId).runs.find(({ id }) => id === cto51Handoff.runId)
+          if (handoffDraft && run?.state === 'publishing' && run.draftId) {
+            await finishCto51Submission(handoffDraft.taskId, { ...run, draftId: run.draftId }, cto51Handoff.reply)
+          }
+        })
+      }
       const sspaiHandoff = activeView === sspaiEditorView ? sspaiManual : undefined
       if (sspaiHandoff) {
         await serial(async () => {
@@ -1534,6 +1667,30 @@ async function createWindow(): Promise<void> {
         throw new Error('这次发布没有可打开的草稿。')
       }
       assertPlatformEnabled(run.platform)
+      if (run.platform === '51cto') {
+        if ((await cto51.account())?.id !== run.owner) throw new Error('请先登录保存这份草稿的 51CTO 账号。')
+        await cto51.draft(run.owner, run.draftId)
+        cto51Manual?.close()
+        cto51Manual = undefined
+        const contents = cto51EditorView.webContents
+        const url = cto51DraftUrl(run.draftId)
+        await Promise.race([once(contents, 'did-navigate', { signal: AbortSignal.timeout(12_000) }), contents.loadURL(url)])
+        if (contents.getURL() !== url) throw new Error('51CTO 未打开原草稿。')
+        const handoff: Cto51Handoff = {
+          runId: run.id, draftId: run.draftId,
+          close: await watchCto51Submission(contents.debugger, run.draftId, (reply) => {
+            handoff.reply = reply
+            if (!('accepted' in reply) || !reply.id) return
+            void serial(async () => {
+              const current = tasks.get(task.id).runs.find(({ id }) => id === run.id)
+              if (current?.state === 'publishing') await writeRun(task.id, { ...current, articleId: reply.id })
+            }).catch(() => {})
+          }),
+        }
+        cto51Manual = handoff
+        show(cto51EditorView, '51CTO 博客草稿编辑器', { taskId: task.id, runId: run.id })
+        return
+      }
       const name = platformNames[run.platform]
       const account = await publicationSites[run.platform].account()
       if (!account || run.owner !== account.id) {
@@ -1689,6 +1846,7 @@ async function createWindow(): Promise<void> {
         run.platform === 'bilibili' ? bilibiliArticleUrl(run.publishedUrl) :
         run.platform === 'segmentfault' ? (run.articleId ? segmentfaultArticleUrl(run.articleId) : undefined) :
         run.platform === 'sspai' ? sspaiArticleUrl(run.draftId) :
+        run.platform === '51cto' ? cto51ArticleUrl(run.publishedUrl, run.articleId) :
         run.platform === 'douban' ? doubanArticleUrl(run.publishedUrl) : articleUrl(run.draftId)
       if (!url) throw new Error('这次同步没有可查看的文章链接。')
       try {
@@ -1697,13 +1855,19 @@ async function createWindow(): Promise<void> {
         throw new Error('无法打开系统浏览器。你可以复制同步记录中的文章链接后访问。')
       }
       return { articleOpened: true, needsConfirmation: run.state === 'publish-uncertain' &&
-        run.platform !== 'segmentfault' && run.platform !== 'sspai' }
+        run.platform !== 'segmentfault' && run.platform !== 'sspai' && run.platform !== '51cto' }
     }),
     'relay:open-sspai-result': (action?: Action) => serial(async () => {
       const run = articleRun(selectedTask(action), action?.runId)
       if (run.platform !== 'sspai') throw new Error('这次发布没有可查看的少数派页面。')
       await sspaiView.webContents.loadURL(sspaiManagementUrl)
       show(sspaiView, '少数派文章管理')
+    }),
+    'relay:open-51cto-result': (action?: Action) => serial(async () => {
+      const run = articleRun(selectedTask(action), action?.runId)
+      if (run.platform !== '51cto' || (await cto51.account())?.id !== run.owner) throw new Error('请先登录这次发布使用的 51CTO 账号。')
+      await cto51View.webContents.loadURL(cto51ManagementUrl)
+      show(cto51View, '51CTO 文章管理')
     }),
     'relay:open-douban-result': (action?: Action) => serial(async () => {
       const run = articleRun(selectedTask(action), action?.runId)
@@ -1736,6 +1900,16 @@ async function createWindow(): Promise<void> {
       const preview = run.juejinAudit !== 'rejected' && juejinId(run.articleId) ? juejinReviewUrl(run.articleId) : undefined
       show(juejinView, preview ? '掘金审核预览' : '掘金文章管理')
       await juejinView.webContents.loadURL(preview ?? juejinArticles)
+    }),
+    'relay:mark-51cto-rejected': (action?: Action) => serial(async () => {
+      const task = selectedTask(action)
+      const run = articleRun(task, action?.runId)
+      if (run.platform !== '51cto' || run.state !== 'publish-uncertain' || run.cto51Audit === 'rejected') {
+        throw new Error('只有仍待核对的 51CTO 发布记录可以标记为审核未通过。')
+      }
+      const notice = '51CTO 文章已手动标记为审核未通过。'
+      await writeRun(task.id, { ...run, cto51Audit: 'rejected', error: notice })
+      return notice
     }),
     'relay:mark-published': (action?: Action) => serial(async () => {
       const task = selectedTask(action)
@@ -1839,6 +2013,8 @@ async function createWindow(): Promise<void> {
   })
   window.on('resize', () => resizeBrowser())
   window.on('closed', () => {
+    cto51Manual?.close()
+    cto51Session.webRequest.onBeforeRequest(null)
     weiboAccountWatch?.abort()
     juejinAuditMonitor.close()
     segmentfaultManual?.watch.close()
@@ -1851,7 +2027,7 @@ async function createWindow(): Promise<void> {
     juejinSession.webRequest.onBeforeRequest(null)
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel)
     zhihuDraftCheckView?.webContents.close()
-    for (const view of [sourceView, zhihuView, sspaiView, sspaiEditorView, weiboView, juejinView, jianshuView, doubanView, doubanEditorView,
+    for (const view of [sourceView, zhihuView, cto51View, cto51EditorView, sspaiView, sspaiEditorView, weiboView, juejinView, jianshuView, doubanView, doubanEditorView,
       bilibiliView, bilibiliEditorView, bilibiliManagementView, segmentfaultView, segmentfaultEditorView]) {
       view.webContents.close()
     }

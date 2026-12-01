@@ -13,6 +13,7 @@ import { checkZhihuArticle, publishZhihuDraft } from '../dist/zhihu-publish.js'
 import { Weibo, findWeiboPublishedUrl, isWeiboSsoCallback, weiboArticleUrl, weiboDraftUrl, weiboEditor, weiboHistoryUrl } from '../dist/weibo.js'
 import { checkWeiboArticle, publishWeiboDraft } from '../dist/weibo-publish.js'
 import { chromiumUserAgent, publicationUrlStatus } from '../dist/browser.js'
+import { Cto51, checkCto51Account, cto51EditorUrl, cto51Fingerprint, parseCto51Defaults } from '../dist/cto51.js'
 import { Bilibili, bilibiliEditorScript, bilibiliHome, bilibiliPublishEndpoint, checkBilibiliAccount, isBilibiliLoginCallback, watchBilibiliSubmission } from '../dist/bilibili.js'
 import { checkDoubanAccount, Douban, doubanAccountUrl, doubanArticleUrl, doubanDraftFingerprint, doubanDraftUrl } from '../dist/douban.js'
 import { checkJianshuAccount, Jianshu, jianshuArticleUrl, jianshuDraftUrl, jianshuHome } from '../dist/jianshu.js'
@@ -26,6 +27,232 @@ import { publishJuejinDraft } from '../dist/juejin-publish.js'
 import { monitorJuejinPublishResponse } from '../dist/juejin-publish-response.js'
 import { monitorJuejinAudits } from '../dist/juejin-audit.js'
 
+test('checks 51CTO editor account and distinguishes sign-out from unavailable account evidence', async () => {
+  const html = (profile = 'http://blog.51cto.com/u_123', csrf = '<meta content="test-token" name="csrf-token">') =>
+    `<head>${csrf}</head><li class="more user"><a href="javascript:;"><img src="avatar.png"></a>
+      <div class="ins"><a href="${profile}" target="_blank">我的博客</a><a href="/user/logout">退出</a></div></li>`
+  const session = {}
+  const check = (event, ...args) => checkCto51Account(session, (options) => {
+    assert.deepEqual(options, { url: cto51EditorUrl, session, credentials: 'include', cache: 'no-store', redirect: 'manual' })
+    const probe = new EventEmitter()
+    probe.setHeader = (name, value) => assert.deepEqual([name, value], ['Accept', 'text/html'])
+    probe.end = () => {
+      if (event === 'response') args[0].once?.('end', () => probe.emit('close'))
+      probe.emit(event, ...args)
+    }
+    probe.abort = () => probe.emit('close')
+    return probe
+  })
+  const page = (body) => {
+    const response = Object.assign(new EventEmitter(), { statusCode: 200 })
+    const result = check('response', response)
+    response.emit('data', Buffer.from(body))
+    response.emit('end')
+    return result
+  }
+
+  assert.deepEqual(await page(html()), { id: 'u_123', csrfToken: 'test-token' })
+  assert.equal(await check('redirect', 302, 'GET', 'https://blog.51cto.com/user/login?reback=editor'), null)
+  assert.equal(await check('response', { statusCode: 401 }), null)
+  await assert.rejects(check('redirect', 302, 'GET', 'https://example.org/user/login'), /非预期地址/)
+  await assert.rejects(check('response', { statusCode: 503 }), /HTTP 503/)
+  assert.deepEqual(await page(html('/u_123', '')), { id: 'u_123', csrfToken: undefined })
+  await assert.rejects(page(html('https://example.org/u_123')), /未返回可识别/)
+  await assert.rejects(page(html().replace('/user/logout', '/user/login')), /未返回可识别/)
+  await assert.rejects(page('<meta name="csrf-token" content="test-token">'), /未返回可识别/)
+})
+
+test('verifies 51CTO Markdown and images, reuses the draft and checks submission by article ID', async () => {
+  const id = '41'
+  const title = '测试标题'
+  const publicUrl = 'https://blog.51cto.com/owner/73'
+  const writes = []
+  let owner = 'owner'
+  let draft
+  let corrupt = false
+  let uploadFailed = true
+  let uploadCount = 0
+  let dispatched = false
+  let audit = '1'
+  let anonymousChallenge = false
+  let reply = 'offline'
+  const original = { title, html: '<img data-relay-image="0"><img data-relay-image="1">', images: ['first', 'second'] }
+  const identity = async () => ({ id: owner, csrfToken: 'session-token' })
+  const site = new Cto51(async (url, init) => {
+    const { pathname } = new URL(url)
+    const fields = init.body
+    if (pathname === '/getUploadSign') return Response.json({ code: 0, data: { sign: 'upload-token', allows: 'image/png', sizeLimit: 100 } })
+    if (pathname === '/getUploadConfig') {
+      assert.equal(fields.get('ext'), 'image/png')
+      return Response.json({ code: 0, data: { url: 'https://51cto-edu-image-1253198479.cos.ap-beijing.myqcloud.com/', fields: {
+        key: `images/blog/front/test/${++uploadCount}.png`, policy: 'p', 'x-amz-algorithm': 'a',
+        'x-amz-signature': 's', 'x-amz-credential': 'c', 'X-Amz-Date': 'd',
+      } } })
+    }
+    if (pathname === '/blogger/draft') {
+      writes.push(fields.get('did'))
+      assert.equal(fields.get('_csrf'), 'session-token')
+      draft = Object.fromEntries(fields)
+      return Response.json({ status: 1, data: { did: id } })
+    }
+    if (pathname === `/blogger/draft/${id}`) {
+      const form = { title: draft.title, content: corrupt ? '损坏' : draft.content, did: id, is_old: '0', pid: draft.pid, cate_id: draft.cate_id, tag: draft.tag }
+      return new Response(`<a href="/${owner}">我的博客</a><a href="/user/logout">退出</a><script>var submitForm = {\n${
+        Object.entries(form).map(([key, value]) => `${key}: ${JSON.stringify(value)},`).join('\n')}\n}</script>`)
+    }
+    if (pathname === '/category/get-child') return Response.json({ status: 1, data: [
+      { id: '17', name: '一级', item: [{ id: '18', name: '二级' }] }, { id: '19', name: '无二级分类' },
+      { id: '20', name: '手动一级', item: [{ id: '21', name: '手动二级' }] },
+    ] })
+    if (pathname === '/blogger/publish') {
+      assert.equal(dispatched, true)
+      assert.equal(fields.get('did'), id)
+      assert.equal(fields.get('blog_id'), id)
+      assert.equal(fields.get('check'), '1')
+      if (reply === 'offline') throw new Error('connection lost')
+      if (reply === 'rejected') return Response.json({ status: 0, msg: '请完成验证。' })
+      return Response.json({ status: 1, msg: 'success', data: { request: publicUrl } })
+    }
+    assert.equal(pathname, '/creative-center-ajax/list')
+    const { type } = JSON.parse(fields.get('data'))
+    const item = { blog_id: '73', title, type: audit, blog_url: publicUrl }
+    const matchingTab = type === (audit === '6' ? 6 : 0) || (type === 2 && audit === '2')
+    return Response.json({ status: 1, data: { list: matchingTab ? [item, { ...item, blog_id: '74' }] : [] } })
+  }, async (url, init) => {
+    assert.equal(init.credentials, 'omit')
+    if (init.method === 'POST') {
+      assert.deepEqual([...init.body.keys()], ['key', 'policy', 'x-amz-algorithm', 'x-amz-signature', 'x-amz-credential', 'X-Amz-Date', 'Content-Type', 'file'])
+      return new Response(null, { status: uploadFailed && uploadCount === 2 ? 503 : 204 })
+    }
+    assert.equal(url, publicUrl)
+    return new Response(anonymousChallenge ? '<title>Security Verification</title>' :
+      `<meta property="og:url" content="${publicUrl}"><div class="article-content">公开正文</div>`)
+  }, identity)
+  const saved = []
+  const save = (existing) => site.saveDraft('owner', original, existing, async (value) => saved.push(value),
+    async () => new Blob(['image'], { type: 'image/png' }), () => {},
+    async (_html, images) => images.map((url) => `![](<${url}>)`).join('\n\n'))
+  await assert.rejects(save(), /上传失败/)
+  assert.deepEqual(writes, [])
+  uploadFailed = false
+  corrupt = true
+  await assert.rejects(save(), /回读与标题/)
+  assert.deepEqual(saved, [id])
+  corrupt = false
+  const current = await save(id)
+  assert.deepEqual(writes, ['', id])
+  assert.equal(current.fingerprint, cto51Fingerprint(title, draft.content))
+  assert.match((await site.submit('owner', id, current.fingerprint, async () => assert.fail('unexpected submit'))).rejected, /分类和标签/)
+  const defaults = { categoryId: '17', subcategoryId: '18', tags: ['默认一', '默认二'] }
+  const stop = async () => { throw new Error('stop before final submission') }
+  await assert.rejects(site.submit('owner', id, current.fingerprint, stop, defaults), /stop before final submission/)
+  assert.deepEqual([draft.pid, draft.cate_id, draft.tag], ['17', '18', '默认一,默认二'])
+  assert.deepEqual(writes, ['', id, id])
+  draft.pid = ''
+  draft.cate_id = '19'
+  draft.tag = ''
+  await assert.rejects(site.submit('owner', id, current.fingerprint, stop, defaults), /stop before final submission/)
+  assert.deepEqual([draft.pid, draft.cate_id, draft.tag], ['', '19', '默认一,默认二'])
+  draft.pid = '17'
+  draft.cate_id = ''
+  draft.tag = '手动标签'
+  await assert.rejects(site.submit('owner', id, current.fingerprint, stop, defaults), /stop before final submission/)
+  assert.deepEqual([draft.pid, draft.cate_id, draft.tag], ['17', '18', '手动标签'])
+  draft.pid = '20'
+  draft.cate_id = ''
+  draft.tag = ''
+  const partial = await site.submit('owner', id, current.fingerprint, async () => assert.fail('missing manual child'), defaults)
+  assert.match(partial.rejected, /二级分类/)
+  assert.deepEqual([draft.pid, draft.cate_id, draft.tag], ['20', '', '默认一,默认二'])
+  draft.pid = '19'
+  draft.cate_id = ''
+  draft.tag = '手动标签'
+  const beforeManual = writes.length
+  await assert.rejects(site.submit('owner', id, current.fingerprint, stop, defaults), /stop before final submission/)
+  assert.equal(writes.length, beforeManual)
+  draft.pid = '17'
+  draft.cate_id = ''
+  draft.tag = '测试'
+  assert.match((await site.submit('owner', id, current.fingerprint, async () => assert.fail('missing child'))).rejected, /二级分类/)
+  draft.cate_id = '18'
+  owner = 'other'
+  await assert.rejects(site.submit('owner', id, current.fingerprint, async () => assert.fail('wrong account')), /回读当前账号/)
+  owner = 'owner'
+  const submit = () => site.submit('owner', id, current.fingerprint, async () => { dispatched = true })
+  await assert.rejects(submit(), /connection lost/)
+  reply = 'rejected'
+  assert.deepEqual(await submit(), { rejected: '请完成验证。' })
+  reply = 'accepted'
+  assert.deepEqual(await submit(), { accepted: true, id: '73' })
+  assert.equal(await site.publication('owner', id, title), undefined)
+  assert.deepEqual(await site.publication('owner', id, title, '73'), { audit: 'reviewing' })
+  audit = '6'
+  assert.deepEqual(await site.publication('owner', id, title, '73'), { audit: 'rejected', articleId: '73', reason: '' })
+  audit = '2'
+  assert.deepEqual(await site.publication('owner', id, title, '73'), { url: publicUrl })
+  anonymousChallenge = true
+  assert.deepEqual(await site.publication('owner', id, title, '73'), { url: publicUrl })
+})
+
+test('recovers a missing 51CTO article ID from a single rejected record at the submission minute', async () => {
+  const title = '同名文章'
+  const finishedAt = '2026-12-01T02:09:14.657Z'
+  const rejectedArticle = { title, blog_id: 73, add_time_str: '2026-12-01 10:09', reason: '非原创' }
+  const earlierArticle = { ...rejectedArticle, blog_id: 72, add_time_str: '2026-12-01 10:08' }
+  let rejected = [earlierArticle, rejectedArticle]
+  let pagination = ''
+  const site = new Cto51(async (_url, init) => {
+    const { type, q } = JSON.parse(init.body.get('data'))
+    assert.equal(q, title)
+    return Response.json({ status: 1, data: { list: type === 6 ? rejected : [], pagination } })
+  }, async () => assert.fail('rejected records must not be checked as public'), async () => ({ id: 'owner', csrfToken: 'token' }))
+
+  const check = () => site.publication('owner', '41', title, undefined, finishedAt)
+  assert.deepEqual(await check(), { audit: 'rejected', articleId: '73', reason: '非原创' })
+  assert.equal(await site.publication('owner', '41', title, '74', finishedAt), undefined)
+  assert.equal(await site.publication('owner', '41', title), undefined)
+  pagination = '<ul class="pagination"></ul>'
+  assert.equal(await check(), undefined)
+  pagination = ''
+  rejected.push({ ...rejectedArticle, blog_id: 74 })
+  assert.equal(await check(), undefined)
+  rejected = [earlierArticle, { ...rejectedArticle, title: '不同标题' }]
+  assert.equal(await check(), undefined)
+})
+
+test('stores and reloads 51CTO publishing defaults per account', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'article-relay-51cto-defaults-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const store = await TaskStore.open(root)
+  const first = parseCto51Defaults({ categoryId: '17', subcategoryId: '18', tags: [' 文档 ', '工具', '文档'] })
+  const second = parseCto51Defaults({ categoryId: '19', tags: ['另一账号'] })
+  assert.equal(parseCto51Defaults({ categoryId: '17', tags: ['<'] }), undefined)
+  assert.equal(parseCto51Defaults({ categoryId: '17', tags: ['1', '2', '3', '4', '5', '6'] }), undefined)
+  assert.deepEqual(first.tags, ['文档', '工具'])
+  await store.saveCto51Defaults('u_first', first)
+  await store.saveCto51Defaults('u_second', second)
+  const reopened = await TaskStore.open(root)
+  assert.deepEqual(await reopened.cto51Defaults('u_first'), first)
+  assert.deepEqual(await reopened.cto51Defaults('u_second'), second)
+  assert.equal(await reopened.cto51Defaults('u_third'), undefined)
+})
+
+test('keeps interrupted 51CTO submissions blocked after a restart', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'article-relay-51cto-interrupted-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const store = await TaskStore.open(root)
+  const task = await store.findOrCreate('https://mp.weixin.qq.com/s/cto51interrupt')
+  const run = { id: 'run', platform: '51cto', owner: 'owner', account: 'owner', startedAt: new Date().toISOString(),
+    state: 'publishing', draftId: '41', articleId: '73', cto51Fingerprint: 'verified' }
+  await store.update(task.id, { importState: 'ready', article: { title: '测试', images: [] }, runs: [run] })
+  const reopened = await TaskStore.open(root)
+  const interrupted = reopened.get(task.id).runs[0]
+  assert.equal(interrupted.state, 'publish-uncertain')
+  assert.equal(interrupted.articleId, '73')
+  assert.equal(canOpenDraft(interrupted, [interrupted]), false)
+  const results = await publishMissingPlatforms(() => reopened.get(task.id), async () => assert.fail('unexpected resubmit'), ['51cto'])
+  assert.deepEqual(results, [{ platform: '51cto', state: 'needs-check' }])
+})
 
 test('checks the current SSPAI account and distinguishes sign-out from an unavailable response', async () => {
   const anonymousRequest = async () => assert.fail('unexpected anonymous request')
@@ -235,6 +462,8 @@ test('initializes the bridge without CommonJS exports in a sandboxed preload', a
   assert.equal(JSON.stringify(await bridge.openWeiboResult('task', 'run')),
     '{"channel":"relay:open-weibo-result","args":{"taskId":"task","runId":"run"}}')
   assert.equal(JSON.stringify(await bridge.markPublished('task', 'run')), '{"channel":"relay:mark-published","args":{"taskId":"task","runId":"run"}}')
+  assert.equal(JSON.stringify(await bridge.markCto51Rejected('task', 'run')),
+    '{"channel":"relay:mark-51cto-rejected","args":{"taskId":"task","runId":"run"}}')
   const accounts = []
   bridge.onWeiboAccountChanged((name) => accounts.push(name))
   weiboAccountChanged({ sender: 'internal event' }, '微博账号')
@@ -730,8 +959,8 @@ test('publishes only eligible platforms, keeps going after failures, and include
   const states = (outcomes) => outcomes.map(({ state }) => state)
 
   assert.equal(blockingPublication(task.runs, 'weibo'), published)
-  assert.deepEqual(states(await batch(() => ({ loginRequired: true }))), ['login-required', 'already-published', 'login-required', 'login-required', 'login-required', 'login-required', 'login-required', 'login-required'])
-  assert.deepEqual(attempts, ['zhihu', 'juejin', 'jianshu', 'douban', 'bilibili', 'segmentfault', 'sspai'])
+  assert.deepEqual(states(await batch(() => ({ loginRequired: true }))), ['login-required', 'already-published', 'login-required', 'login-required', 'login-required', 'login-required', 'login-required', 'login-required', 'login-required'])
+  assert.deepEqual(attempts, ['zhihu', 'juejin', 'jianshu', 'douban', 'bilibili', 'segmentfault', 'sspai', '51cto'])
 
   task.runs = clearPublishedRun(task.runs, published)
   assert.deepEqual(task.runs, [zhihuFailure])
@@ -741,9 +970,9 @@ test('publishes only eligible platforms, keeps going after failures, and include
     if (platform === 'juejin') return { saved: true, publishNotice: '请补齐分类和标签。' }
     return { published: true }
   })
-  assert.deepEqual(states(retried), ['failed', 'published', 'saved', 'published', 'published', 'published', 'published', 'published'])
+  assert.deepEqual(states(retried), ['failed', 'published', 'saved', 'published', 'published', 'published', 'published', 'published', 'published'])
   assert.equal(retried[0].detail, '连接失败')
-  assert.deepEqual(attempts, ['zhihu', 'weibo', 'juejin', 'jianshu', 'douban', 'bilibili', 'segmentfault', 'sspai'])
+  assert.deepEqual(attempts, ['zhihu', 'weibo', 'juejin', 'jianshu', 'douban', 'bilibili', 'segmentfault', 'sspai', '51cto'])
 
   task.runs = [{ ...zhihuFailure, state: 'publish-uncertain' }, published]
   attempts.length = 0
@@ -753,8 +982,9 @@ test('publishes only eligible platforms, keeps going after failures, and include
   task.runs.push({ platform: 'bilibili', state: 'publish-uncertain', bilibiliAudit: 'reviewing' })
   task.runs.push({ platform: 'segmentfault', state: 'publish-uncertain', segmentfaultAudit: 'reviewing' })
   task.runs.push({ platform: 'sspai', state: 'publish-uncertain', sspaiAudit: 'reviewing' })
+  task.runs.push({ platform: '51cto', state: 'publish-uncertain', cto51Audit: 'reviewing' })
   assert.deepEqual(states(await batch(() => assert.fail('unexpected publication'))),
-    ['needs-check', 'already-published', 'needs-check', 'needs-check', 'needs-check', 'reviewing', 'reviewing', 'reviewing'])
+    ['needs-check', 'already-published', 'needs-check', 'needs-check', 'needs-check', 'reviewing', 'reviewing', 'reviewing', 'reviewing'])
   assert.deepEqual(attempts, [])
 })
 
@@ -762,14 +992,14 @@ test('persists enabled platforms and includes only those platforms in batch publ
   const root = await mkdtemp(join(tmpdir(), 'article-relay-platforms-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const store = await TaskStore.open(root)
-  const defaultPlatforms = ['zhihu', 'weibo', 'juejin', 'douban', 'bilibili', 'segmentfault', 'sspai']
+  const defaultPlatforms = ['zhihu', 'weibo', 'juejin', 'douban', 'bilibili']
   assert.deepEqual(await store.enabledPlatforms(), defaultPlatforms)
-  assert.deepEqual(await store.saveEnabledPlatforms(['jianshu', 'weibo']), ['weibo', 'jianshu'])
+  assert.deepEqual(await store.saveEnabledPlatforms(['51cto', 'jianshu', 'weibo']), ['weibo', 'jianshu', '51cto'])
   await assert.rejects(store.saveEnabledPlatforms([]), /至少选择一个/)
   await assert.rejects(store.saveEnabledPlatforms(['weibo', 'unknown']), /不支持/)
   const reopened = await TaskStore.open(root)
   const enabled = await reopened.enabledPlatforms()
-  assert.deepEqual(enabled, ['weibo', 'jianshu'])
+  assert.deepEqual(enabled, ['weibo', 'jianshu', '51cto'])
 
   const task = { importState: 'ready', article: {}, runs: [{ platform: 'weibo', state: 'published' }] }
   const attempts = []
@@ -777,10 +1007,15 @@ test('persists enabled platforms and includes only those platforms in batch publ
     attempts.push(platform)
     return { published: true }
   }, enabled)
-  assert.deepEqual(attempts, ['jianshu'])
+  assert.deepEqual(attempts, ['jianshu', '51cto'])
   assert.deepEqual(outcomes.map(({ platform, state }) => [platform, state]), [
-    ['weibo', 'already-published'], ['jianshu', 'published'],
+    ['weibo', 'already-published'], ['jianshu', 'published'], ['51cto', 'published'],
   ])
+  assert.deepEqual(await store.saveEnabledPlatforms(['51cto']), ['51cto'])
+  assert.deepEqual(await reopened.enabledPlatforms(), ['51cto'])
+  task.runs.push({ platform: '51cto', state: 'published' })
+  assert.deepEqual(await publishMissingPlatforms(() => task, async () => assert.fail('unexpected publication'), ['51cto']),
+    [{ platform: '51cto', state: 'already-published' }])
 
   const settings = join(root, 'publication-platforms.json')
   await writeFile(settings, JSON.stringify(['jianshu', 'retired-platform']))

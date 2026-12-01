@@ -6,20 +6,21 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web'
 import type { DoubanAudit } from './douban.js'
+import { parseCto51Defaults, type Cto51Defaults } from './cto51.js'
 import { parseJuejinDefaults, type JuejinDefaults } from './juejin.js'
 import { parseSegmentfaultTags, type SegmentfaultTag } from './segmentfault.js'
 import { wechatArticleUrl, type Article } from './wechat.js'
 
 export type ImportState = 'pending' | 'reading' | 'paused' | 'downloading' | 'ready' | 'failed'
 
-export const platformNames = { zhihu: '知乎', weibo: '微博', juejin: '掘金', jianshu: '简书', douban: '豆瓣', bilibili: '哔哩哔哩', segmentfault: '思否', sspai: '少数派' } as const
+export const platformNames = { zhihu: '知乎', weibo: '微博', juejin: '掘金', jianshu: '简书', douban: '豆瓣', bilibili: '哔哩哔哩', segmentfault: '思否', sspai: '少数派', '51cto': '51CTO 博客' } as const
 export type Platform = keyof typeof platformNames
 const allPlatforms = Object.keys(platformNames) as Platform[]
-const defaultPlatforms = allPlatforms.filter((platform) => platform !== 'jianshu')
+const defaultPlatforms: Platform[] = ['zhihu', 'weibo', 'juejin', 'douban', 'bilibili']
 
 function parseEnabledPlatforms(value: unknown): Platform[] {
   if (!Array.isArray(value) || !value.length) throw new Error('请至少选择一个发布平台。')
-  if (value.some((platform) => typeof platform !== 'string' || !Object.hasOwn(platformNames, platform))) {
+  if (value.some((platform) => !allPlatforms.includes(platform))) {
     throw new Error('包含不支持的发布平台。')
   }
   return allPlatforms.filter((platform) => value.includes(platform))
@@ -46,6 +47,8 @@ export interface SyncRun {
   sspaiFingerprint?: string
   sspaiOwnerSlug?: string
   sspaiAudit?: 'reviewing' | 'rejected'
+  cto51Fingerprint?: string
+  cto51Audit?: 'reviewing' | 'rejected'
   articleId?: string
   articleTitle?: string
   publishedUrl?: string
@@ -151,7 +154,7 @@ export async function publishMissingPlatforms(
     const prior = blockingPublication(current.runs, platform)
     if (prior) {
       outcomes.push({ platform, state: prior.state === 'published' ? 'already-published' :
-        (prior.juejinAudit ?? prior.doubanAudit ?? prior.bilibiliAudit ?? prior.segmentfaultAudit ?? prior.sspaiAudit) === 'reviewing' ? 'reviewing' : 'needs-check' })
+        (prior.juejinAudit ?? prior.doubanAudit ?? prior.bilibiliAudit ?? prior.segmentfaultAudit ?? prior.sspaiAudit ?? prior.cto51Audit) === 'reviewing' ? 'reviewing' : 'needs-check' })
       continue
     }
     try {
@@ -321,6 +324,24 @@ export class TaskStore {
   async saveJuejinDefaults(owner: string, defaults: JuejinDefaults): Promise<void> {
     const records = await this.readJuejinDefaults()
     await atomicWrite(join(this.root, 'juejin-defaults.json'), JSON.stringify({ ...records, [owner]: defaults }))
+  }
+
+  private async readCto51Defaults(): Promise<Record<string, unknown>> {
+    const content = await readOptional(join(this.root, '51cto-defaults.json'))
+    if (content === undefined) return {}
+    const records: unknown = JSON.parse(content)
+    if (!records || typeof records !== 'object' || Array.isArray(records)) throw new Error('无法读取 51CTO 发布默认值。')
+    return records as Record<string, unknown>
+  }
+
+  async cto51Defaults(owner: string): Promise<Cto51Defaults | undefined> {
+    const records = await this.readCto51Defaults()
+    return Object.hasOwn(records, owner) ? parseCto51Defaults(records[owner]) : undefined
+  }
+
+  async saveCto51Defaults(owner: string, defaults: Cto51Defaults): Promise<void> {
+    const records = await this.readCto51Defaults()
+    await atomicWrite(join(this.root, '51cto-defaults.json'), JSON.stringify({ ...records, [owner]: defaults }))
   }
 
   private async readSegmentfaultDefaults(): Promise<Record<string, unknown>> {

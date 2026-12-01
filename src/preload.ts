@@ -20,9 +20,13 @@ contextBridge.exposeInMainWorld('relay', {
   openBilibili: () => ipcRenderer.invoke('relay:open-bilibili'),
   openSegmentfault: () => ipcRenderer.invoke('relay:open-segmentfault'),
   openSspai: () => ipcRenderer.invoke('relay:open-sspai'),
+  openCto51: () => ipcRenderer.invoke('relay:open-51cto'),
   getJuejinDefaults: () => ipcRenderer.invoke('relay:juejin-defaults'),
   searchJuejinTags: (owner: string, query: string) => ipcRenderer.invoke('relay:juejin-tags', { owner, query }),
   saveJuejinDefaults: (owner: string, defaults: JuejinDefaults) => ipcRenderer.invoke('relay:save-juejin-defaults', { owner, defaults }),
+  getCto51Defaults: () => ipcRenderer.invoke('relay:51cto-defaults'),
+  saveCto51Defaults: (owner: string, defaults: import('./cto51.js').Cto51Defaults) =>
+    ipcRenderer.invoke('relay:save-51cto-defaults', { owner, defaults }),
   getSegmentfaultDefaults: () => ipcRenderer.invoke('relay:segmentfault-defaults'),
   searchSegmentfaultTags: (owner: string, query: string) => ipcRenderer.invoke('relay:segmentfault-tags', { owner, query }),
   saveSegmentfaultDefaults: (owner: string, defaults: import('./segmentfault.js').SegmentfaultTag[]) =>
@@ -47,9 +51,11 @@ contextBridge.exposeInMainWorld('relay', {
   openSegmentfaultResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:show-article', { taskId, runId, openOnly: true }),
   openSspaiArticle: (taskId: string, runId: string) => ipcRenderer.invoke('relay:show-article', { taskId, runId, openOnly: true }),
   openSspaiResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-sspai-result', { taskId, runId }),
+  openCto51Result: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-51cto-result', { taskId, runId }),
   openDoubanResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-douban-result', { taskId, runId }),
   openWeiboResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-weibo-result', { taskId, runId }),
   openJuejinResult: (taskId: string, runId: string) => ipcRenderer.invoke('relay:open-juejin-result', { taskId, runId }),
+  markCto51Rejected: (taskId: string, runId: string) => ipcRenderer.invoke('relay:mark-51cto-rejected', { taskId, runId }),
   markPublished: (taskId: string, runId: string, url?: string) =>
     ipcRenderer.invoke('relay:mark-published', url ? { taskId, runId, url } : { taskId, runId }),
   onProgress: (callback: (taskId: string, label: string) => void) => {
